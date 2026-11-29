@@ -9,7 +9,7 @@ The junior needs:
 1. `daily_runner.py`.
 2. A privately supplied `.env` beside it, using the keys in [.env.example](../.env.example).
 3. Python 3.10+, the dependencies below, Chromium, a visible desktop browser session, and bank-approved network access.
-4. Authority to work on the selected Request Date and to make the prompted mapping/review decisions.
+4. Authority to work on the City Bank My Q requests in scope and to make the prompted review decisions.
 
 **Validation status:** the file and offline tests were implemented, but this assistant session could not execute them: shell execution and editor diagnostics were denied by the session's unavailable Auto-mode safety check. No live daily batch was run. The new runner is **for supervised validation, not an asserted production-ready unattended system**.
 
@@ -74,9 +74,9 @@ The startup menu offers:
 
 | Choice | Mode | What it does |
 |---|---|---|
-| Enter / 1 | Inspect | Logs into the bank, discovers the selected day's requests and reads eligible UR fields. No Verify Save/download or bank upload. |
-| 2 | Prepare | Also matches Verify, asks for mapping, Saves selected attachments in Verify, downloads/prepares PDFs and asks for visual review. No bank uploads. |
-| 3 | Run | Preparation plus per-file-approved real bank uploads; **never City Bank Save**. |
+| Enter / 1 | Inspect | Logs into City Bank My Q and reads eligible UR fields. No Verify Save/download or bank upload. |
+| 2 | Prepare | After startup authorization, automatically maps and saves the selected attachments in Verify, and prepares local PDFs without per-document prompts. No bank uploads. |
+| 3 | Run | Preparation plus PDF review and per-file-approved real bank uploads; **never City Bank Save**. |
 
 Explicit inspection command:
 
@@ -84,17 +84,20 @@ Explicit inspection command:
 ./agent/.venv/bin/python daily_runner.py --mode inspect
 ```
 
-Today means **City Bank Request Date in Asia/Dhaka**. The scope/date is printed and must be confirmed. This is a snapshot of files discovered at startup, not a background watcher for new arrivals.
+The runner opens **City Bank My Q**, not CM Q. It does not set either Request Date field, so the queue can include older requests as well as today's. It prints that scope for confirmation before logging in. It is not a background watcher for new arrivals.
 
-The runner sets both Request Date endpoints and enumerates all filtered jqx pages. If it cannot recognize the date widget safely, it asks the junior to select the date through the visible bank calendar; it then validates the displayed values. It does not guess a date format or silently process older files.
+By default, the runner reads the grid that My Q loads automatically. It works through the queue one page at a time and asks before opening the next page. It does not submit the Search form or fill the date calendar; it finds each request by its exact serial and request reference on the current page.
 
-Every returned row must match the requested date and have a serial/name/RRN identity. Changed totals, repeated pages, unreadable dates or incomplete counts block processing. Compare the discovery total/date with the visible bank queue before authorizing preparation.
+To work on just one request, launch `./agent/.venv/bin/python daily_runner.py --serial CA-0001234` (replace the example with the real serial). The runner searches My Q for that serial only and stops if it cannot resolve one exact request. Supply the full serial if the abbreviated form is ambiguous. No Request Date filter is set.
+
+Every returned row must have a serial/name/RRN identity and a readable Request Date. The date helps confirm request identity later; it is not an eligibility filter. Changed totals, repeated pages, or incomplete counts block processing.
 
 ### Completion handling
 
 - Green **Received (Full)** text: skipped.
 - Blank MIS: eligible for further checks, not automatically authorized to upload.
-- Other/unreadable status: held for review.
+- Other/unreadable City Bank MIS status: held for review.
+- In Prepare and Run, the runner reads the City Bank requirements, then checks the status of the matched Verify report. Only **Finished** reports are opened for document collection. A different, blank or unreadable Verify status is logged as `SKIPPED_VERIFY_NOT_FINISHED`; the runner returns to City Bank and continues with the next request without consuming the file limit.
 - An earlier upload attempt, interrupted operation or uncertain source Save in this runner's checkpoint: no automatic retry.
 
 Additional-person/unrecognized UR input layouts are held rather than mixing applicant and co-applicant/guarantor documents. Existing uploaded Report documents are never replaced automatically. DOC source links are not the same as uploaded Report links.
@@ -107,33 +110,25 @@ Only after offline tests pass and inspection is confirmed:
 # One eligible file only; real Verify selection Saves, no bank uploads:
 ./agent/.venv/bin/python daily_runner.py --mode prepare --limit 1
 
-# One eligible file, with mapping, PDF review and real-upload approval prompts:
+# One eligible file, with automatic mapping, PDF review and real-upload approval prompts:
 ./agent/.venv/bin/python daily_runner.py --mode run --limit 1
 ```
 
 `--limit` counts eligible processed files after skips, not every scanned row. Without it, the menu/run processes the discovered eligible requests sequentially.
 
-For an explicitly authorized different date:
+One startup confirmation covers My Q scope and, if applicable, saving attachment selections in Verify. Prepare mode does not ask for per-document approvals. Run mode still requires PDF review and explicit approval for actual bank uploads. Enter/default declines consent; `q` or Ctrl+C stops the run. Keep the browser open and do not edit Verify answers, remarks, verification state or bank details while it is working.
 
-```bash
-./agent/.venv/bin/python daily_runner.py --mode inspect --date YYYY-MM-DD
-```
+### Automatic attachment mapping
 
-The runner does not execute automatically just because it was launched: date scope, source preparation and each final upload require explicit confirmations. Enter/default declines consent. `s` at mapping/page-selection prompts holds the file; `q` or Ctrl+C stops the day. Keep the browser open and do not edit Verify answers, remarks, verification state or bank details while reviewing candidates.
-
-### The junior's mapping work (OCR is intentionally skipped)
-
-- Clear Business/Office/House/Applicant Sign attachment labels receive a proposal, which still needs confirmation.
-- LOI is a fixed source bucket, **not** a reliable document classification. For Self Declaration, Salary Certificate or Pay Slip, read the actual document and enter the correct attachment number(s). A single LOI candidate is not automatically assigned by label alone.
-- Authorization/withdrawal letters are chosen from Bank Verification attachments. Read the document and confirm the bank/account/person; do not substitute a statement.
-- When several source reports/trips/banks match, choose the correct version explicitly using request/report context. Never choose the first merely to continue.
-- `p NUMBER` at the attachment prompt opens the visible image/PDF preview. Close the preview and return to the trip before continuing in the terminal. The junior can also inspect trips in the visible browser.
-- Multiple attachment numbers can represent one multi-page document only after the junior confirms that grouping.
-- Unknown fields require an explicit REPORT versus DOCUMENT decision. Unresolved mapping holds the whole file; the runner does not perform automatic partial uploads.
+- Before preparing any PDFs, the runner checks the full Verify trip list and inventories the attachment cards on every primary-applicant trip. It does not use co-applicant or guarantor attachments. If trip IDs or the available attachment metadata disagree with the inventory, it holds the request.
+- The City Bank request and matched Finished Verify report establish the applicant. OCR classifies the contents of attachments on the eligible applicant trips; it does not look for the applicant's name inside those attachments. It checks attachments regardless of their card label. For example, a visible **Payslip** heading can satisfy a **Pay Slip** request even on a generic `LOI` or Office card.
+- Salary Certificates, Letters of Introduction and Pay Slips come from the applicant's Office or Business trips. The combined **Letter of Introduction (LOI) / Salary Certificate (Original)** field prefers a Salary Certificate if both types are available. Pay Slip and Self Declaration are separate document types.
+- When there are multiple matches for an office income field, the runner picks one automatically and logs `AUTO_PICK`. For the same type, it prefers an Office trip to a Business trip, then stronger document evidence; stable IDs break ties. Each requested income field gets a standalone PDF from one attachment, not a merge of duplicate submissions.
+- Authorization letters must match the bank and any account number requested; a statement is not a substitute. Unresolved fields or trips hold the whole request. No partial uploads are attempted. Visual PDF review is required before upload.
 
 ### Verify Save behavior
 
-After the complete field plan is confirmed, each group uses:
+After the complete field plan is mapped, each group uses:
 
 **Open/select trip → select intended attachments → controlled Verify Save → fresh persisted-selection verification → Download Selected.**
 
@@ -145,11 +140,11 @@ This is a real source write. Inspect mode does not permit it. City Bank Save is 
 
 The original native generated PDF is retained. Missing attachment pages/identity evidence blocks the file; raw images are never substituted to fabricate a form.
 
-For standalone documents, the junior explicitly chooses the complete attachment page range from the native generated PDF, excluding report sheets/unrelated pages. The original is retained.
+For standalone documents, the runner identifies attachment pages in the native download and excludes the report cover. It holds output it cannot identify safely. The original is retained.
 
-Every final PDF must be below **1,000,000 bytes**, renderable and page-complete, with relevant identity text preserved. Compression retains native layout/text and protects larger shared image uses. PDF pages and previews must still be visually checked for readable details, correct orientation, all attachments and required applicant photo/signature/stamp.
+Every prepared PDF must be below **1,000,000 bytes**, renderable and page-complete, with relevant identity text preserved. Prepare mode writes PDFs and previews without asking for approval, and does not mark them as cleared for upload.
 
-Only an explicit YES after reviewing the exact final file sets its review flag. A changed file hash invalidates approval. No size/hash check proves visual correctness.
+In Run mode, review the exact final PDF for readability, correct orientation, identity, and all required pages and details. Only an explicit YES sets the review flag; a changed hash invalidates approval. No size/hash check proves visual correctness.
 
 ### Upload behavior
 
@@ -194,7 +189,7 @@ runs/daily/
         └── bank_uploaded_NO_SAVE.png
 ```
 
-Request checkpoints use full serial plus bank request reference, not just applicant name. Existing receipt/checkpoint files are never a reason to assume real bank completion; inspect actual statuses and bank evidence.
+The folder date is the day the runner started (Asia/Dhaka), not a Request Date filter. Request checkpoints use full serial plus bank request reference, not just applicant name. The runner checks earlier dated checkpoints for prior attempts and terminal states. A checkpoint is not proof of real bank completion; inspect actual statuses and bank evidence.
 
 ## 6. Failure/restart rules
 

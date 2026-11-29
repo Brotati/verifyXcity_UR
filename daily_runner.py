@@ -9,13 +9,16 @@ ONE-TIME SETUP (Python 3.10+; desktop/display required):
 RUN:
     python daily_runner.py                 # Safe startup menu; Enter = inspect only
     python daily_runner.py --mode inspect
+    python daily_runner.py --serial CA-0001234  # Work only on the matching My Q request
     python daily_runner.py --mode prepare --limit 1
     python daily_runner.py --mode run --limit 1
 
-Today means City Bank REQUEST DATE in Asia/Dhaka. Preparation SAVES attachment
-selections in Verify. Run mode additionally uploads approved PDFs immediately.
-CITY BANK SAVE/FINAL SUBMISSION IS ALWAYS FORBIDDEN. Unclear mappings are chosen
-by the operator; PDF visual review is mandatory. Never blindly retry uploads.
+Scope is City Bank MY Q, with no Request Date filter. Preparation SAVES
+attachment selections in Verify. Run mode additionally uploads approved PDFs immediately.
+CITY BANK SAVE/FINAL SUBMISSION IS ALWAYS FORBIDDEN. Local OCR matches document
+content on the verified applicant's trips; visual review is mandatory before a bank upload.
+Finish all work on the current page, print its results, then ask yes/no before
+opening the next page. Only yes/y advances; Enter/no stops. Never blindly retry uploads.
 
 Self-contained: does not import agent/ or any other project Python file.
 """
@@ -47,6 +50,7 @@ VERSION = "1.0.0-supervised"
 ROOT = Path(__file__).resolve().parent
 LIMIT = 1_000_000
 TERMINAL_STATES = {"UPLOADED_NO_BANK_SAVE", "UPLOADED_UNVERIFIED_NO_BANK_SAVE", "SKIPPED_RECEIVED_FULL"}
+OFFICE_INCOME_FIELDS = {"salary", "payslip", "loi", "loi_or_salary"}
 pdf: Any = None
 expect: Any = None
 
@@ -59,12 +63,37 @@ class HoldFile(RuntimeError):
     """Needs human attention: no more writes for this file."""
 
 
+class VerifyNotFinished(HoldFile):
+    """The matched Verify report cannot be used until its status is Finished."""
+
+    def __init__(self, status: str):
+        self.status = status
+        super().__init__(f"Verify status is {status!r}; only Finished reports are eligible." if status
+                         else "Verify status is blank or unreadable; only Finished reports are eligible.")
+
+
 class QuitDay(Exception):
     pass
 
 
 def norm(value: Any) -> str:
     return " ".join(re.sub(r"[^\w\s]", " ", str(value or "").casefold()).split())
+
+
+def requested_serial(value: str) -> str:
+    serial = value.strip().upper()
+    if not re.fullmatch(r"[A-Z]+-(?:[0-9]{4}-[0-9]{2}-)?[0-9]+", serial):
+        raise argparse.ArgumentTypeError("use PREFIX-YYYY-MM-NUMBER or PREFIX-NUMBER")
+    return serial
+
+
+def matches_requested_serial(requested: str, actual: str) -> bool:
+    if actual.upper() == requested:
+        return True
+    if requested.count("-") == 1:
+        prefix, suffix = requested.split("-")
+        return re.fullmatch(rf"{re.escape(prefix)}-[0-9]{{4}}-[0-9]{{2}}-{re.escape(suffix)}", actual, re.I) is not None
+    return False
 
 
 def digest(path: Path) -> str:
@@ -214,9 +243,25 @@ class Journal:
         self.directory = directory
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.path = directory / "checkpoint.json"
-        self.state = json.loads(self.path.read_text()) if self.path.exists() else {"version": VERSION, "jobs": {}}
-        if not isinstance(self.state.get("jobs"), dict):
-            raise StopDay("Checkpoint is invalid; do not overwrite it or bypass prior attempts.")
+        self.state = self.read_checkpoint(self.path) if self.path.exists() else {"version": VERSION, "jobs": {}}
+        # My Q can contain the same request on later run dates. Keep the
+        # no-retry guard across dated logs, including logs from date-scoped runs.
+        self.blocked_prior: set[str] = set()
+        for path in directory.parent.glob("????-??-??/checkpoint.json"):
+            if path != self.path:
+                self.blocked_prior.update(key for key, record in self.read_checkpoint(path)["jobs"].items()
+                                          if self.blocks_resume(record))
+
+    @staticmethod
+    def read_checkpoint(path: Path) -> dict:
+        try:
+            state = json.loads(path.read_text())
+        except (OSError, ValueError):
+            raise StopDay(f"Cannot read checkpoint {path}; do not bypass prior attempts.") from None
+        if (not isinstance(state, dict) or not isinstance(state.get("jobs"), dict)
+                or any(not isinstance(record, dict) for record in state["jobs"].values())):
+            raise StopDay(f"Invalid checkpoint {path}; do not bypass prior attempts.")
+        return state
 
     def log(self, stage: str, message: str) -> None:
         line = f"[{datetime.now().strftime('%H:%M:%S')}] {stage}: {message}"
@@ -227,9 +272,12 @@ class Journal:
     def get(self, job: Job) -> dict:
         return self.state["jobs"].get(job.key, {})
 
+    @staticmethod
+    def blocks_resume(record: dict) -> bool:
+        return bool(record.get("uploads") or record.get("source_save_uncertain") or record.get("in_progress")) or record.get("status") in TERMINAL_STATES
+
     def blocked_resume(self, job: Job) -> bool:
-        previous = self.get(job)
-        return bool(previous.get("uploads") or previous.get("source_save_uncertain") or previous.get("in_progress")) or previous.get("status") in TERMINAL_STATES
+        return job.key in self.blocked_prior or self.blocks_resume(self.get(job))
 
     def update(self, job: Job, **changes: Any) -> dict:
         record = self.state["jobs"].setdefault(job.key, {"job": asdict(job), "uploads": [], "bank_save_clicked": False})
@@ -267,25 +315,54 @@ GRID_SNAPSHOT = r"""() => {
    if(found.length!==1)throw Error('Missing/ambiguous grid column: '+key);
    indices[key]=found[0].i;
  }
- const rows=[];
- for(const row of grid.querySelectorAll('div[role=row]')){
-   const cells=[...row.querySelectorAll('[role=gridcell][columnindex]')];
-   const cell=key=>cells.find(c=>Number(c.getAttribute('columnindex'))===indices[key]);
-   const text=key=>cell(key)?.innerText.trim()||'';
-   if(!text('serial'))continue;
-   const status=cell('mis');
-   if(!status || !status.getClientRects().length || getComputedStyle(status).visibility!=='visible')
-     throw Error('MIS cell is not rendered');
-   const walker=document.createTreeWalker(status,NodeFilter.SHOW_TEXT);let n;const colors=[];
-   while((n=walker.nextNode()))if(n.textContent.trim() && n.parentElement?.getClientRects().length)
-     colors.push(getComputedStyle(n.parentElement).color);
-   rows.push({serial:text('serial'),applicant:text('applicant'),rrn:text('rrn'),request_date:text('request_date'),mis:text('mis'),colors});
- }
  const info=jq.jqxGrid('getpaginginformation');
  const data=jq.jqxGrid('getdatainformation');
- const total=Number.isInteger(info.rowscount)?info.rowscount:data?.rowscount;
- if(!Number.isInteger(total)||total<0)throw Error('Grid total count unavailable');
- return {rows, page:info.pagenum, pages:info.pagescount,total,indices};
+ const count=(value,name)=>{
+   if(typeof value==='string'){
+     if(!/^\d+$/.test(value.trim()))throw Error('Invalid grid '+name);
+     value=Number(value.trim());
+   }
+   if(!Number.isSafeInteger(value)||value<0)throw Error('Grid '+name+' unavailable');
+   return value;
+ };
+ const total=count(info.rowscount ?? data?.rowscount,'total count');
+ const page=count(info.pagenum,'page number'),pages=count(info.pagescount,'page count');
+ const pageSize=count(info.pagesize,'page size');
+ if(pageSize<1)throw Error('Invalid bank page size');
+ let records=jq.jqxGrid('getdisplayrows');
+ if(!Array.isArray(records))throw Error('Loaded bank records are unavailable');
+ // Server-paged grids expose the current batch; client-paged grids expose all
+ // display rows. Neither is limited to the DOM viewport's recycled row nodes.
+ if(records.length>pageSize)records=records.slice(page*pageSize,(page+1)*pageSize);
+ const expected=Math.min(pageSize,Math.max(0,total-page*pageSize));
+ if(records.length!==expected)throw Error('Current page data is incomplete: '+records.length+' of '+expected+' loaded');
+ const field=key=>columns[indices[key]].datafield;
+ for(const key of ['serial','applicant','rrn','request_date'])if(!field(key))throw Error('Missing bound field: '+key);
+ const statusColumn=columns[indices.mis];
+ if(typeof statusColumn.cellsrenderer!=='function')throw Error('MIS font renderer unavailable; cannot infer completion');
+ const rows=[];
+ for(const record of records){
+   if(!record)throw Error('Empty bound record');
+   const text=key=>String(record[field(key)]??'').trim();
+   if(!text('serial'))throw Error('Bound record is missing its file serial');
+   const position=count(record.boundindex,'bound row index');
+   const resolved=jq.jqxGrid('getrowdata',position);
+   if(!resolved||String(resolved[field('serial')]??'').trim()!==text('serial')||String(resolved[field('rrn')]??'').trim()!==text('rrn'))
+     throw Error('MIS renderer row identity mismatch');
+   // Use the bank's actual read-only MIS renderer, including its inline green
+   // font definition, so offscreen rows are not misclassified from raw flags.
+   const holder=document.createElement('div');
+   holder.innerHTML=statusColumn.cellsrenderer(position);
+   const mis=holder.textContent.trim()||String(record.mis_report_receive_status??'').trim();
+   const colors=[];const walker=document.createTreeWalker(holder,NodeFilter.SHOW_TEXT);let node;
+   while((node=walker.nextNode()))if(node.textContent.trim()){
+     let element=node.parentElement,color='';
+     while(element&&element!==holder){if(element.style.color){color=element.style.color;break;}element=element.parentElement;}
+     colors.push(color); // An unknown/class-only color is held, never assumed green.
+   }
+   rows.push({serial:text('serial'),applicant:text('applicant'),rrn:text('rrn'),request_date:text('request_date'),mis,colors});
+ }
+ return {rows,page,pages,total,page_size:pageSize,indices};
 }"""
 
 
@@ -298,6 +375,7 @@ class BankPortal:
         document.addEventListener('submit',e=>{if(!window.__bankLoginAllowed){e.preventDefault();e.stopImmediatePropagation();}},true);""")
         self.page = self.context.new_page()
         self.frame: Any = None
+        self.serial_search_term: str | None = None
         self.read_posts: set[str] = set()
         self.upload_id: str | None = None
         self.upload_used = False
@@ -344,23 +422,24 @@ class BankPortal:
         self.page.locator("#my_queue_btn").click()
         self.wait_grid()
 
-    def snapshot(self) -> dict:
-        try:
-            return self.page.evaluate(GRID_SNAPSHOT)
-        except Exception:
-            raise StopDay("Bank grid metadata is unavailable/changed. Review selectors; no date scope can be assumed.") from None
-
-    def wait_grid(self, page_number: int | None = None, expected_date: date | None = None) -> dict:
+    def wait_grid(self, page_number: int | None = None) -> dict:
         last = None
         stable = 0
+        reason = "grid is still changing/loading"
         deadline = time.monotonic() + 65
         while time.monotonic() < deadline:
             try:
                 current = self.page.evaluate(GRID_SNAPSHOT)
                 signature = json.dumps(current, sort_keys=True)
-                ready = (page_number is None or current["page"] == page_number) and (current["total"] == 0 or bool(current["rows"]))
-                if expected_date is not None:
-                    ready = ready and all(parse_date(r["request_date"]) == expected_date for r in current["rows"])
+                correct_page = page_number is None or current['page'] == page_number
+                rendered = current['total'] == 0 or bool(current['rows'])
+                ready = correct_page and rendered
+                if not correct_page:
+                    reason = f"displayed page {current['page']} differs from expected page {page_number}"
+                elif not rendered:
+                    reason = "bank reports records but has not rendered request rows"
+                else:
+                    reason = "grid is still changing/loading"
                 if ready and signature == last:
                     stable += 1
                     if stable >= 3:
@@ -368,95 +447,158 @@ class BankPortal:
                 else:
                     stable = 0
                 last = signature
-            except Exception:
+            except Exception as error:
                 stable = 0
+                reason = str(error).splitlines()[0][:240] or type(error).__name__
             self.page.wait_for_timeout(450)
-        raise StopDay("Bank grid did not settle in the expected page/date scope. No work may proceed.")
+        raise StopDay('Bank grid did not settle: ' + reason + '. No work may proceed.')
 
-    def apply_search(self) -> None:
+    def goto_queue_page(self, number: int) -> None:
+        self.page.evaluate("""n=>{
+            const grid=document.querySelector('#jqxgrid')||document.querySelector('.jqx-grid');
+            window.jQuery(grid).jqxGrid('gotopage',n);
+        }""", number)
+
+    def search_file_serial(self, term: str) -> dict:
+        """Run a nonempty, explicitly requested serial lookup on My Q."""
+        self.page.locator("#file_serial_no").fill(term)
+        token = re.compile(rf"(?<![A-Za-z0-9]){re.escape(term)}(?![A-Za-z0-9])", re.I)
+
         def matches(response: Any) -> bool:
             request = response.request
-            if urlparse(response.url).hostname != urlparse(self.cfg.bank).hostname or request.resource_type not in {"xhr", "fetch"}:
+            if (urlparse(response.url).hostname != urlparse(self.cfg.bank).hostname
+                    or request.resource_type not in {"xhr", "fetch"} or request.method not in {"GET", "POST"}):
                 return False
-            payload = request.url + " " + (request.post_data or "")
-            return any(key in payload for key in ("file_serial_no", "req_from_dtc", "req_to_dtc"))
+            payload = unquote_plus(request.url + " " + (request.post_data or ""))
+            return "file_serial_no" in payload and token.search(payload) is not None
+
         try:
             with self.page.expect_response(matches, timeout=60000) as event:
                 self.page.locator("#grid_search").click()
             if not event.value.ok or event.value.finished():
-                raise StopDay("Bank queue search returned an incomplete/error response; no processing permitted.")
+                raise StopDay("The targeted My Q search returned an error or incomplete response.")
         except StopDay:
             raise
         except Exception:
-            raise StopDay("Could not confirm the bank's filter-search response. Inspect the current search contract; do not assume an empty queue.") from None
+            raise StopDay("Could not verify the targeted My Q serial search. No request was opened.") from None
+        return self.wait_grid(page_number=0)
 
-    def set_dates(self, target: date) -> None:
-        for selector in ("#req_from_dtc", "#req_to_dtc"):
-            control = self.page.locator(selector)
-            if control.count() != 1:
-                raise StopDay("Bank Request Date filter controls changed.")
-            applied = control.evaluate("""(el,iso)=>{
-                const [y,m,d]=iso.split('-').map(Number),date=new Date(y,m-1,d),jq=window.jQuery?.(el);
-                if(el.type==='date'){el.value=iso;el.dispatchEvent(new Event('change',{bubbles:true}));return true;}
-                if(el._flatpickr){el._flatpickr.setDate(date,true);return true;}
-                if(jq?.data('datepicker')){jq.datepicker('setDate',date);return true;}
-                if(jq?.data('jqxDateTimeInput')){jq.jqxDateTimeInput('setDate',date);return true;}
-                return false;
-            }""", target.isoformat())
-            if not applied:
-                print(f"In the visible bank calendar, set {selector} to {target.isoformat()} (Request Date).")
-                if not confirm("Have you selected the date using the bank calendar?"):
-                    raise StopDay("Date-filter setup declined; no files processed.")
-            try:
-                if parse_date(control.input_value()) != target:
-                    raise StopDay("Request Date control does not match the requested date.")
-            except HoldFile:
-                raise StopDay("Cannot validate the date displayed by the bank calendar. Stop and review the date format.") from None
-        serial_filter = self.page.locator("#file_serial_no")
-        if serial_filter.count():
-            serial_filter.fill("")
-        self.apply_search()
-        self.wait_grid(expected_date=target)
+    def find_requested_job(self, serial: str) -> Job:
+        term = serial.split("-")[-1] if serial.count("-") == 1 else serial
+        state = self.search_file_serial(term)
+        if state["total"] != len(state["rows"]):
+            raise StopDay("The targeted My Q search returned more than one page; supply the full file serial.")
+        matches = [row for row in state["rows"] if matches_requested_serial(serial, row["serial"])]
+        if len(matches) != 1:
+            raise StopDay(f"Expected one exact match for {serial} in My Q, found {len(matches)}. No request was opened.")
+        job = Job(**matches[0])
+        if not job.applicant or not job.rrn:
+            raise StopDay("The matched request is missing its applicant or request reference.")
+        parse_date(job.request_date)
+        self.serial_search_term = term
+        self.queue_current_page = 1
+        self.queue_total, self.queue_pages = state["total"], state["pages"]
+        self.journal.log("TARGET", f"Unique My Q match: {job.serial}")
+        return job
 
-    def discover(self, target: date) -> list[Job]:
-        self.set_dates(target)
-        first = self.snapshot()
-        jobs: dict[str, Job] = {}
-        pages_seen: set[str] = set()
-        total = first["total"]
-        pages = first["pages"]
+    def discover(self, can_continue: Any = None) -> Any:
+        """Lazy My Q scan: finish this page's work before asking to open the next."""
+        first = self.wait_grid()  # My Q loads its own grid; never submit the Search form.
+        self.queue_total, self.queue_pages = first['total'], first['pages']
+        self.queue_current_page = 1
+        total, pages = self.queue_total, self.queue_pages
+        evidence = {'queue': 'My Q', 'request_date_filter_applied': False, 'total': total,
+                    'pages': pages, 'visited_pages': [], 'complete': False}
+        path = self.journal.directory / 'discovery.json'
+        atomic_json(path, evidence)
         if total == 0:
-            if first["rows"]:
-                raise StopDay("Bank reports zero total but shows request rows; stop for review.")
-            self.journal.log("DISCOVERY", f"No requests returned for {target.isoformat()}.")
-            return []
+            if first['rows']:
+                raise StopDay('Bank reports zero total but shows request rows; stop for review.')
+            evidence['complete'] = True
+            atomic_json(path, evidence)
+            self.journal.log('DISCOVERY', 'No requests returned in My Q.')
+            return iter(())
         if not isinstance(pages, int) or pages < 1:
-            raise StopDay("Invalid queue page count.")
-        self.page.evaluate("window.jQuery('#jqxgrid').jqxGrid('gotopage',0)")
-        for number in range(max(1, pages)):
-            if number:
-                self.page.evaluate("n=>window.jQuery('#jqxgrid').jqxGrid('gotopage',n)", number)
-            state = self.wait_grid(page_number=number, expected_date=target)
-            if state["total"] != total or state["pages"] != pages:
-                raise StopDay("Queue changed during discovery. Restart read-only discovery before any writes.")
-            fingerprint = json.dumps(state["rows"], sort_keys=True)
-            if fingerprint in pages_seen and total:
-                raise StopDay("Repeated queue page detected; discovery is incomplete.")
-            pages_seen.add(fingerprint)
-            for raw in state["rows"]:
-                job = Job(**raw)
-                if not job.rrn or not job.applicant or parse_date(job.request_date) != target:
-                    raise StopDay("Queue row lacks a safe request identity or has a different Request Date.")
-                if job.key in jobs:
-                    raise StopDay("Duplicate request across queue pages; do not risk double processing.")
-                jobs[job.key] = job
-            self.journal.log("DISCOVERY", f"page {number + 1}/{max(1,pages)}, {len(jobs)} requests collected")
-        if len(jobs) != total:
-            raise StopDay("Visible unique request count differs from bank total; queue snapshot is incomplete.")
-        self.journal.log("DISCOVERY", f"{len(jobs)} requests for {target.isoformat()} (Asia/Dhaka)")
-        return list(jobs.values())
+            raise StopDay('Invalid queue page count.')
+        if first['page'] != 0:
+            self.goto_queue_page(0)
 
-    def current_row(self, job: Job) -> Any:
+        def read_page(number: int) -> tuple[dict, list[Job]]:
+            state = self.wait_grid(page_number=number)
+            if state['total'] != total or state['pages'] != pages:
+                raise StopDay('Queue totals changed while working. Stop and restart with checkpoints; do not risk missed/duplicate files.')
+            jobs = [Job(**raw) for raw in state['rows']]
+            for job in jobs:
+                if not job.rrn or not job.applicant:
+                    raise StopDay('Queue row has an invalid request identity.')
+                try:
+                    parse_date(job.request_date)  # Dates still help verify identity, not scope.
+                except (HoldFile, ValueError):
+                    raise StopDay('Queue row has an unreadable Request Date.') from None
+            if len({job.key for job in jobs}) != len(jobs):
+                raise StopDay('Duplicate requests on one queue page.')
+            return state, jobs
+
+        def iterator() -> Any:
+            seen: set[str] = set()
+            page_keys: list[list[str]] = []
+            for number in range(pages):
+                self.queue_current_page = number + 1
+                _, jobs = read_page(number)
+                keys = [job.key for job in jobs]
+                if any(key in seen for key in keys):
+                    raise StopDay('Repeated request on a later page; no further processing.')
+                page_keys.append(keys)
+                seen.update(keys)
+                record = {'page': number + 1, 'jobs': [asdict(job) for job in jobs], 'work_finished': False}
+                evidence['visited_pages'].append(record)
+                atomic_json(path, evidence)
+                before = {job.key: json.dumps(self.journal.get(job), sort_keys=True) for job in jobs}
+                self.journal.log('PAGE_START', f'Page {number + 1}/{pages}: {len(jobs)} files. Next page will require your yes.')
+                # The caller performs all inspection/preparation/uploads for each
+                # yielded job before requesting another. No eager page scanning.
+                for job in jobs:
+                    yield job
+                counts: dict[str, int] = {}
+                for job in jobs:
+                    current = self.journal.get(job)
+                    status = current.get('status', 'NOT_PROCESSED')
+                    if before[job.key] == json.dumps(current, sort_keys=True) and current:
+                        status = 'SKIPPED_CHECKPOINT'
+                    counts[status] = counts.get(status, 0) + 1
+                record.update(work_finished=True, results=counts)
+                atomic_json(path, evidence)
+                self.journal.summary()
+                self.journal.log('PAGE_DONE', f'Page {number + 1}/{pages} finished: ' + ', '.join(f'{status}={count}' for status, count in sorted(counts.items())))
+                self.journal.log('PAGE_DONE', 'Held/skipped files are not claimed as successful uploads. City Bank Save was not clicked.')
+                if number == pages - 1:
+                    if len(seen) != total:
+                        raise StopDay('Unique request count differs from bank total after the final page.')
+                    evidence['complete'] = True
+                    atomic_json(path, evidence)
+                    return
+                if can_continue is not None and not can_continue():
+                    evidence.update(stop_reason='file_limit_reached', stopped_before_page=number + 2)
+                    atomic_json(path, evidence)
+                    self.journal.log('LIMIT', 'File limit reached; next page not opened.')
+                    return
+                answer = prompt(f'Page {number + 1} is finished. Go to page {number + 2}/{pages}? [yes/no; Enter=no; q=stop]')
+                if answer.casefold() not in {'yes', 'y'}:
+                    evidence.update(stop_reason='operator_declined_next_page', stopped_before_page=number + 2)
+                    atomic_json(path, evidence)
+                    self.journal.log('PAUSED', f'Stopped after page {number + 1}; next page was not opened.')
+                    return
+                # Recheck the previously visited queue order before advancing.
+                self.close_ur()
+                for previous in range(number + 1):
+                    self.goto_queue_page(previous)
+                    _, prior_jobs = read_page(previous)
+                    if [job.key for job in prior_jobs] != page_keys[previous]:
+                        raise StopDay('Queue order changed while working; stop before opening a new page.')
+                self.goto_queue_page(number + 1)
+        return iterator()
+
+    def close_ur(self) -> None:
         if self.frame:
             # Dismiss the parent modal through its close icon, never its Save.
             self.page.keyboard.press("Escape")
@@ -469,14 +611,25 @@ class BankPortal:
                     self.page.goto(self.cfg.bank + "/cpv-agency", wait_until="domcontentloaded")
                     self.page.locator("#my_queue_btn").wait_for(timeout=60000)
                     self.page.locator("#my_queue_btn").click()
+                    page_number = self.queue_current_page - 1
+                    if self.serial_search_term:
+                        self.wait_grid()
+                        self.search_file_serial(self.serial_search_term)
+                    elif self.wait_grid()["page"] != page_number:
+                        self.goto_queue_page(page_number)
+                        self.wait_grid(page_number=page_number)
             self.frame = None
-        self.page.locator("#file_serial_no").fill(job.serial)
-        self.apply_search()
-        state = self.wait_grid()
-        matches = [r for r in state["rows"] if r["serial"] == job.serial and r["rrn"] == job.rrn]
+
+    def current_row(self, job: Job) -> Any:
+        self.close_ur()
+        page_number = self.queue_current_page - 1
+        state = self.wait_grid(page_number=page_number)
+        if state["total"] != self.queue_total or state["pages"] != self.queue_pages:
+            raise StopDay("My Q totals changed while working; restart with the existing checkpoints.")
+        matches = [(i, r) for i, r in enumerate(state["rows"]) if r["serial"] == job.serial and r["rrn"] == job.rrn]
         if len(matches) != 1:
-            raise HoldFile("The exact bank serial/RRN is not uniquely visible after filtering.")
-        current = matches[0]
+            raise HoldFile("The exact bank serial/RRN is not uniquely present on the current My Q page.")
+        offset, current = matches[0]
         if norm(current["applicant"]) != norm(job.applicant) or parse_date(current["request_date"]) != parse_date(job.request_date):
             raise HoldFile("Bank identity/request date changed.")
         decision = mis_decision(current["mis"], current["colors"])
@@ -486,6 +639,19 @@ class BankPortal:
         serial_cell = self.page.locator(f"[role=gridcell][columnindex='{indices['serial']}']").filter(has_text=re.compile(r"^" + re.escape(job.serial) + r"$"))
         rrn_cell = self.page.locator(f"[role=gridcell][columnindex='{indices['rrn']}']").filter(has_text=re.compile(r"^" + re.escape(job.rrn) + r"$"))
         row = self.page.locator("div[role=row]").filter(has=serial_cell).filter(has=rrn_cell)
+        if not row.count():  # jqx recycles offscreen row elements.
+            display_index = page_number * state["page_size"] + offset
+            try:
+                self.page.evaluate("""([page,index])=>{
+                    const grid=document.querySelector('#jqxgrid')||document.querySelector('.jqx-grid');
+                    const jq=window.jQuery(grid);
+                    const currentPage=()=>Number(jq.jqxGrid('getpaginginformation').pagenum);
+                    if(currentPage()!==page)throw Error('My Q page changed');
+                    jq.jqxGrid('ensurerowvisible',index);
+                    if(currentPage()!==page)throw Error('My Q page changed while revealing row');
+                }""", [page_number, display_index])
+            except Exception:
+                raise HoldFile("Could not reveal the exact request on this My Q page; no row was opened.") from None
         expect(row).to_have_count(1)
         return row
 
@@ -687,22 +853,37 @@ def ocr_normalize(value: str) -> str:
 def classify_document(text: str, quality: float) -> dict:
     """Conservative local rules, not a calibrated AI probability. Conflicts hold."""
     body = ocr_normalize(text)
-    heading = ocr_normalize(" ".join(text.splitlines()[:20]))[:1200]
-    scores = {kind: 0 for kind in ("declaration", "salary", "payslip", "authorization", "statement")}
+    heading_lines = [ocr_normalize(line) for line in text.splitlines()[:20]]
+    heading = " ".join(heading_lines)[:1200]
+    title_lines = heading_lines + [f"{a} {b}".strip() for a, b in zip(heading_lines, heading_lines[1:])]
+    scores = {kind: 0 for kind in ("declaration", "salary", "payslip", "authorization", "statement", "loi")}
     evidence = {kind: [] for kind in scores}
     title_hits: set[str] = set()
+    explicit_titles: set[str] = set()
+
     def add(kind: str, pattern: str, points: int, title=False) -> None:
         if re.search(pattern, heading if title else body, re.I):
             scores[kind] += points
             evidence[kind].append(pattern)
             if title:
                 title_hits.add(kind)
+                if kind in {'payslip', 'salary', 'loi', 'declaration'} and any(
+                    re.fullmatch(rf'(?:{pattern})(?: original| (?:for|month|period) .+)?', line, re.I) for line in title_lines
+                ):
+                    explicit_titles.add(kind)
     add("payslip", r"\bpay\s*slip\b|\bsalary slip\b|\bpayroll statement\b|\bpay statement\b|বেতন স্লিপ|বেতনের বিবরণী", 8, True)
     for pattern in (r"\bgross (?:pay|salary)\b", r"\bnet (?:pay|salary)\b", r"\bdeductions?\b", r"\bearnings\b", r"\bpay (?:period|month)\b", r"\bbasic (?:pay|salary)\b", r"মোট বেতন", r"নিট বেতন", r"কর্তন", r"মূল বেতন"):
         add("payslip", pattern, 2)
-    add("salary", r"\bsalary certificat(?:e|ion)\b|\bcertificate of salary\b|বেতন সনদ|বেতনের সনদ", 8, True)
+    add("salary", r"\bsalary certi\s*ficat(?:e|ion)\b|\bcertificate of salary\b|বেতন সনদ|বেতনের সনদ", 8, True)
     add("salary", r"\bthis is to certify\b|\bcertify that\b|প্রত্যয়ন", 3)
     add("salary", r"\bmonthly salary\b|\bgross salary\b|\bsalary of\b|\bemployed\b|\bworking as\b|মাসিক বেতন", 2)
+    if "salary" in title_hits:
+        add("salary", r"\b(?:employee (?:id|no|number)|designation|date of joining|job title|employment period)\b|পদবী|যোগদানের তারিখ", 2)
+        add("salary", r"\b(?:(?:basic|net|total|gross monthly) salary|salary (?:breakdown|structure)|remuneration)\b|বেতন কাঠামো", 2)
+    add("loi", r"\bletter of introduction\b", 8, True)
+    if "loi" in title_hits:
+        add("loi", r"\b(?:hereby|pleased to|would like to|wish to) introduce\b", 3)
+        add("loi", r"\b(?:employee|employed|employment|working as)\b", 2)
     add("declaration", r"\b(?:self|income|self income) declaration\b|\bdeclaration of my income\b|\bdeclaration of (?:my )?(?:personal|other|self)(?: [a-z]+){0,3} income\b|আয়ের ঘোষণা|আয় ঘোষণা|আয় ঘোষণা|স্বঘোষণা", 8, True)
     add("declaration", r"\bi (?:hereby )?declare\b|\bmy (?:monthly |personal |other )?income\b|আমি ঘোষণা|আমার আয়|আমার আয়", 4)
     add("declaration", r"\bmonthly income\b|\bpersonal income\b|\bother income\b|মাসিক আয়|মাসিক আয়", 2)
@@ -712,21 +893,66 @@ def classify_document(text: str, quality: float) -> dict:
     add("statement", r"\bbank statement\b|\baccount statement\b|\bstatement of account\b|\btransaction statement\b|হিসাব বিবরণী|ব্যাংক স্টেটমেন্ট", 8, True)
     for pattern in (r"\bopening balance\b", r"\bclosing balance\b", r"\bdebit\b", r"\bcredit\b", r"\btransaction date\b", r"\bdeposit\b", r"প্রারম্ভিক স্থিতি", r"সমাপনী স্থিতি", r"ডেবিট", r"ক্রেডিট", r"জমা"):
         add("statement", pattern, 2)
-    ranked = sorted(scores, key=scores.get, reverse=True)
+    ranked = sorted(scores, key=lambda kind: scores[kind], reverse=True)
     winner, second = ranked[:2]
-    certain = quality >= 60 and scores[winner] >= 10 and scores[winner] - scores[second] >= 4
-    return {"family": winner if certain else "unknown", "scores": scores,
-            "word_confidence": round(quality, 1), "evidence": evidence[winner] if certain else [],
-            "reason": "unique content evidence" if certain else "weak, low-quality or conflicting content"}
+    reason = 'weak, low-quality or conflicting content'
+    if quality >= 60 and len(explicit_titles) == 1:
+        winner = next(iter(explicit_titles))
+        reason = 'explicit document heading'
+    elif quality >= 60 and not explicit_titles and scores[winner] >= 10 and scores[winner] - scores[second] >= 4:
+        reason = 'unique content evidence'
+    else:
+        winner = 'unknown'
+    return {"family": winner, "scores": scores, "word_confidence": round(quality, 1),
+            "evidence": evidence.get(winner, []), "reason": reason}
+
+
+def ocr_phrase_present(value: str, normalized_text: str) -> bool:
+    # Allow OCR to split or join words, not to omit or replace any letters.
+    letters = "".join(ocr_normalize(value).split())
+    if len(letters) < 5:
+        return False
+    pattern = r"\s*".join(map(re.escape, letters))
+    return re.search(rf"(?<![\wঀ-৿]){pattern}(?![\wঀ-৿])", normalized_text) is not None
+
+
+def decide_ocr_readings(readings: list[tuple[str, float, list[str]]], *,
+                        account: str = "", bank_name: str = "") -> tuple[dict, str]:
+    """Identify document content. Applicant ownership comes from the matched Verify report/trip."""
+    expected_account = re.sub(r"\D", "", account)
+    bank_key = ' '.join(word for word in norm(bank_name).split() if word not in {'plc', 'limited', 'ltd'})
+    assessments = []
+    for text, quality, methods in readings:
+        decision = classify_document(text, quality)
+        numbers = {re.sub(r"\D", "", value) for value in re.findall(r"\d[\d \-]{6,}\d", text)} if expected_account else set()
+        account_matches = not expected_account or (quality >= 60 and expected_account in numbers)
+        bank_matches = not bank_name or (quality >= 60 and ocr_phrase_present(bank_key, ocr_normalize(text)))
+        decision.update(bank_context_matches=account_matches and bank_matches, methods=methods)
+        assessments.append((decision, text))
+
+    typed = [(d, text) for d, text in assessments if d['family'] != 'unknown']
+    bank_context_matches = any(d['bank_context_matches'] for d, _ in assessments)
+    families = {d['family'] for d, _ in typed}
+    best, text = max(typed or assessments, key=lambda entry: entry[0]['word_confidence'])
+    result = dict(best)
+    result['content_family'] = next(iter(families)) if len(families) == 1 else 'unknown'
+    if len(families) > 1:
+        result.update(family='unknown', reason='conflicting document types across OCR readings')
+    elif families and not bank_context_matches:
+        result.update(family='unknown', reason='required bank or account details not readable in the document')
+    result['bank_context_matches'] = bank_context_matches
+    result['ocr_passes'] = [d for d, _ in assessments]
+    return result, text
 
 
 class LocalOCR:
     """Tesseract runs locally; document contents are never sent to an OCR API."""
     def __init__(self, cfg: Config, journal: Journal):
         self.cfg, self.journal = cfg, journal
-        self.binary = shutil.which(cfg.tesseract_cmd)
-        if not self.binary:
+        binary = shutil.which(cfg.tesseract_cmd)
+        if not binary:
             raise StopDay("Local OCR requires Tesseract. Install Tesseract plus English/Bengali language data, or set TESSERACT_CMD to its executable path. No OCR files were sent externally.")
+        self.binary = binary
         languages = cfg.ocr_languages.split("+")
         if not languages or any(not re.fullmatch(r"[A-Za-z0-9_]+", name) for name in languages):
             raise StopDay("OCR_LANGUAGES must contain installed language codes, for example eng+ben.")
@@ -752,10 +978,52 @@ class LocalOCR:
                 or host.endswith(".barikoimaps.dev") or host.endswith(".barikoimaps.com")
                 or (host.startswith("barikoi-verify.") and host.endswith(".amazonaws.com")))
 
-    def read(self, context: Any, url: str, directory: Path, key: tuple, applicant: str, account: str = "", bank_name: str = "") -> dict:
-        if key in self.cache:
-            return self.cache[key]
-        folder = Path(tempfile.mkdtemp(prefix="ocr_", dir=directory / "downloads"))
+    def read_document(self, document: Any, folder: Path, attachment_id: Any, profile: str,
+                      language: str, psm: int, dpi: int, use_native: bool, deadline: float) -> tuple[str, float, list[str]]:
+        texts, weights, methods = [], [], []
+        for number, page in enumerate(document, 1):
+            if use_native:
+                native = page.get_text(sort=True).strip()
+                if len(ocr_normalize(native).split()) >= 20 and native.count('�') < 3:
+                    texts.append(native)
+                    weights.append((100., len(native)))
+                    methods.append('native_pdf_text')
+                    continue
+            if time.monotonic() >= deadline:
+                raise HoldFile('Local OCR time limit reached.')
+            scale = min(dpi / 72, math.sqrt(8_000_000 / max(1, page.rect.get_area())))
+            image = folder / f'{profile}_page_{number}.png'
+            page.get_pixmap(matrix=pdf.Matrix(scale, scale), colorspace=pdf.csGRAY, alpha=False).save(image)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise HoldFile('Local OCR time limit reached.')
+            self.journal.log('OCR', f'attachment {attachment_id} page {number}/{len(document)} ({profile}, local only)')
+            try:
+                result = subprocess.run([self.binary, str(image), 'stdout', '-l', language, '--psm', str(psm), 'tsv'],
+                                        capture_output=True, text=True, encoding='utf-8', errors='replace',
+                                        timeout=min(60, remaining), cwd=str(ROOT))
+            except (OSError, subprocess.SubprocessError):
+                raise HoldFile('Local OCR failed or timed out.') from None
+            if result.returncode:
+                raise HoldFile('Tesseract could not read a source document.')
+            lines: dict[tuple, list[str]] = {}
+            for word in csv.DictReader(io.StringIO(result.stdout), delimiter='\t', quoting=csv.QUOTE_NONE):
+                value = (word.get('text') or '').strip()
+                try:
+                    confidence = float(word.get('conf', '-1'))
+                except ValueError:
+                    continue
+                if not value or not 0 <= confidence <= 100:
+                    continue
+                line = tuple(word.get(k, '') for k in ('page_num', 'block_num', 'par_num', 'line_num'))
+                lines.setdefault(line, []).append(value)
+                weights.append((confidence, len(value)))
+            texts.append('\n'.join(' '.join(words) for words in lines.values()))
+            methods.append(profile)
+        quality = sum(value * weight for value, weight in weights) / max(1, sum(weight for _, weight in weights))
+        return '\n\n'.join(texts), quality, methods
+
+    def fetch_asset(self, context: Any, url: str) -> bytes:
         for _ in range(3):
             if not self.allowed_asset(url):
                 raise HoldFile("Attachment OCR URL is not an approved source asset origin; mapping held.")
@@ -780,69 +1048,62 @@ class LocalOCR:
             raise HoldFile("Source document has too many redirects.")
         if not content or len(content) > 25_000_000:
             raise HoldFile("Source asset is empty or exceeds the local OCR size limit.")
+        return content
+
+    def read(self, context: Any, url: str, directory: Path, key: tuple, *, account: str = "", bank_name: str = "") -> dict:
+        cache_key = (*key, account, bank_name)
+        if cache_key in self.cache:
+            return self.cache[cache_key]
+        content = self.fetch_asset(context, url)
+        folder = Path(tempfile.mkdtemp(prefix="ocr_", dir=directory / "downloads"))
         (folder / "original_asset").write_bytes(content)
-        texts, weights, methods = [], [], []
+        languages = self.cfg.ocr_languages
+        profiles = [('auto', languages, 3, 210, True), ('sparse', languages, 11, 265, False)]
+        if 'eng' in languages.split('+'):
+            profiles.append(('english_block', 'eng', 6, 265, False))
+        readings = []
+        failed_profiles = []
         deadline = time.monotonic() + 180
-        with pdf.open(stream=content) as document:
+        try:
+            document = pdf.open(stream=content)
+        except (pdf.FileDataError, ValueError):
+            raise HoldFile('Verify attachment is not a readable PDF or image.') from None
+        with document:
             if document.needs_pass or not 1 <= len(document) <= 8:
                 raise HoldFile("Protected/empty document or more than eight OCR pages; automatic mapping held.")
-            for number, page in enumerate(document, 1):
-                native = page.get_text().strip()
-                if len(ocr_normalize(native).split()) >= 20 and native.count('�') < 3:
-                    texts.append(native)
-                    weights.append((100., max(1, len(native))))
-                    methods.append("native_pdf_text")
-                    continue
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise HoldFile("Local OCR time limit reached; document mapping held.")
-                scale = min(150 / 72, math.sqrt(4_000_000 / max(1, page.rect.get_area())))
-                image = folder / f"page_{number}.png"
-                page.get_pixmap(matrix=pdf.Matrix(scale, scale), alpha=False).save(image)
-                self.journal.log("OCR", f"attachment {key[-1]} page {number}/{len(document)} (local only)")
+            for profile, language, psm, dpi, use_native in profiles:
                 try:
-                    result = subprocess.run([self.binary, str(image), "stdout", "-l", self.cfg.ocr_languages,
-                                             "--psm", "3", "tsv"], capture_output=True, text=True,
-                                            encoding="utf-8", errors="replace", timeout=min(60, remaining), cwd=str(ROOT))
-                except (OSError, subprocess.SubprocessError):
-                    raise HoldFile("Local OCR failed/timed out; no document type guessed.") from None
-                if result.returncode:
-                    raise HoldFile("Tesseract could not read a source document.")
-                lines: dict[tuple, list[str]] = {}
-                for word in csv.DictReader(io.StringIO(result.stdout), delimiter="\t", quoting=csv.QUOTE_NONE):
-                    value = (word.get("text") or "").strip()
-                    try:
-                        confidence = float(word.get("conf", "-1"))
-                    except ValueError:
-                        continue
-                    if not value or confidence < 0:
-                        continue
-                    line = tuple(word.get(k, "") for k in ("page_num", "block_num", "par_num", "line_num"))
-                    lines.setdefault(line, []).append(value)
-                    weights.append((confidence, len(value)))
-                texts.append("\n".join(" ".join(words) for words in lines.values()))
-                methods.append("local_tesseract")
-        text = "\n\n".join(texts)
-        quality = sum(value * weight for value, weight in weights) / max(1, sum(weight for _, weight in weights))
-        decision = classify_document(text, quality)
-        compact = lambda value: re.sub(r"\s+", "", ocr_normalize(value))
-        name = compact(applicant)
-        identity = len(name) >= 5 and name in compact(text)
-        if account and len(re.sub(r"\D", "", account)) >= 8:
-            expected = re.sub(r"\D", "", account)
-            numbers = {re.sub(r"\D", "", value) for value in re.findall(r"\d[\d \-]{6,}\d", text)}
-            identity = identity or expected in numbers
-        bank_key = ' '.join(word for word in norm(bank_name).split() if word not in {'plc', 'limited', 'ltd'})
-        bank_verified = not bank_name or (len(compact(bank_key)) >= 5 and compact(bank_key) in compact(text))
-        decision.update(identity_verified=identity, bank_identity_verified=bank_verified, methods=methods,
-                        evidence_directory=str(folder), asset_sha256=hashlib.sha256(content).hexdigest())
-        if not identity or not bank_verified:
-            decision.update(family="unknown", reason="applicant/account/bank identity not readable in the document")
+                    reading = self.read_document(document, folder, key[-1], profile, language, psm, dpi, use_native, deadline)
+                except HoldFile as error:
+                    failed_profiles.append({'profile': profile, 'reason': str(error)})
+                    continue
+                readings.append(reading)
+                if profile == 'auto' and decide_ocr_readings(readings, account=account, bank_name=bank_name)[0]['family'] != 'unknown':
+                    break  # A good initial reading does not need extra scans.
+        if not readings:
+            raise HoldFile("All local OCR reading modes failed; no attachment was selected.")
+        decision, text = decide_ocr_readings(readings, account=account, bank_name=bank_name)
+        decision.update(evidence_directory=str(folder), asset_sha256=hashlib.sha256(content).hexdigest(),
+                        failed_ocr_profiles=failed_profiles)
         # Financial text stays in the private run directory; never print it.
         (folder / "recognized_text.txt").write_text(text, encoding="utf-8")
         atomic_json(folder / "classification.json", decision)
-        self.cache[key] = decision
+        self.cache[cache_key] = decision
         return decision
+
+
+def ocr_asset_url(metadata: dict, card: Any = None) -> str | None:
+    url = metadata.get('url') or metadata.get('file_url')
+    if not url and card is not None and card.locator('img').count() == 1:
+        url = card.locator('img').get_attribute('src')
+    return url if isinstance(url, str) and url else None
+
+
+def applicant_trip(concern: str) -> bool:
+    text = norm(concern)
+    if text.startswith('applicant s '):
+        return re.match(r'^applicant s (?:co ?applicant|joint applicant|guarantor|spouse)\b', text) is None
+    return bool(re.match(r'^applicant (?:office|business|house|residence|residential|bank)\b', text))
 
 
 class VerifyPortal:
@@ -977,6 +1238,9 @@ class VerifyPortal:
             if len(same_request_day) != 1:
                 raise HoldFile('Multiple source report versions without a unique request-date match; held automatically, not guessed.')
             chosen = same_request_day[0]
+        status = (chosen.get("status") or "").strip()
+        if status.casefold() != "finished":
+            raise VerifyNotFinished(status)
         if not chosen["trips"]:
             raise HoldFile("Source report has no trip IDs.")
         self.file_no = chosen["file"]
@@ -989,21 +1253,40 @@ class VerifyPortal:
         self.modal.wait_for(timeout=60000)
         expect(self.modal).to_contain_text(self.file_no)
         self.page.wait_for_timeout(1000)
-        ids = [re.search(r"\d+", text).group() for text in self.modal.get_by_text(re.compile(r"^Trip \d+$")).all_text_contents()]
-        if not ids or not set(ids).issubset(self.expected_trips):
-            raise HoldFile("Source sidebar trip IDs differ from the chosen report.")
+        trip_labels = self.modal.get_by_text(re.compile(r"^Trip \d+$")).all_text_contents()
+        ids = [text.strip().removeprefix('Trip ') for text in trip_labels]
+        if not ids or len(ids) != len(set(ids)) or set(ids) != self.expected_trips:
+            raise HoldFile("Source sidebar trip IDs differ from the chosen report; the complete trip list could not be verified.")
         trips = []
         for trip_id in ids:
             label = self.modal.get_by_text(f"Trip {trip_id}", exact=True)
             concern = label.locator("xpath=../..").inner_text().strip()
-            self.open_trip(trip_id)
-            attachments = self.cards()
-            trips.append({"id": trip_id, "concern": concern, "attachments": [a[0] for a in attachments]})
+            # Retain the full sidebar for selection controls, but do not open
+            # other people's trips or use their attachments for this applicant.
+            attachments = self.inventory_applicant_trip(trip_id) if applicant_trip(concern) else []
+            trips.append({"id": trip_id, "concern": concern, "attachments": attachments})
         return trips
+
+    def inventory_applicant_trip(self, trip_id: str) -> list[dict]:
+        self.open_trip(trip_id)
+        previous = None
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            cards = [attachment for attachment, _ in self.cards()]
+            server_trip = next((t for t in (self.server or {}).get('trips', [])
+                                if str(t.get('id')) == trip_id), {})
+            metadata = server_trip.get('attachments') or []
+            expected = {str(a['id']) for a in metadata if isinstance(a, dict) and a.get('id') is not None}
+            if cards == previous and expected.issubset({a['id'] for a in cards}):
+                self.journal.log('VERIFY_TRIP', f'Applicant trip {trip_id}: {len(cards)} attachment card(s) checked')
+                return cards
+            previous = cards
+            self.page.wait_for_timeout(350)
+        raise HoldFile(f'Could not verify all attachment cards for applicant trip {trip_id}; PDF preparation held.')
 
     def open_trip(self, trip_id: str) -> None:
         self.modal.get_by_text(f"Trip {trip_id}", exact=True).click()
-        expect(self.modal).to_contain_text(f"Trip #{trip_id}")
+        expect(self.modal).to_contain_text(re.compile(rf"\bTrip\s*#\s*{re.escape(trip_id)}(?!\d)"))
         self.page.wait_for_timeout(350)
 
     def cards(self) -> list[tuple[dict, Any]]:
@@ -1019,7 +1302,8 @@ class VerifyPortal:
             value = box.get_attribute("value")
             if not value or value == "on" or value in seen:
                 continue
-            label = card.inner_text().strip().splitlines()[-1].strip()
+            lines = card.inner_text().strip().splitlines()
+            label = lines[-1].strip() if lines else ''
             if not label or "Trip " in label:
                 continue
             seen.add(value)
@@ -1029,20 +1313,35 @@ class VerifyPortal:
     def sidebar_box(self, trip_id: str) -> Any:
         return self.modal.get_by_text(f"Trip {trip_id}", exact=True).locator("xpath=ancestor::*[.//input[@type='checkbox']][1]").locator("input[type=checkbox]").first
 
-    def auto_mapping(self, fields: list[dict], trips: list[dict], job: Job, directory: Path) -> list[dict]:
-        """No mapping questions: deterministic photos + local OCR documents; ambiguity holds."""
+    def auto_mapping(self, fields: list[dict], trips: list[dict], directory: Path) -> list[dict]:
+        """Map checked applicant trips without operator document-selection prompts."""
         if not self.server:
             raise HoldFile("Source metadata is unavailable for automatic mapping.")
         mappings = []
         server_trips = {str(t.get('id')): t for t in self.server.get('trips', [])}
+        applicant_trips = [t for t in trips if applicant_trip(t['concern'])]
+        if not applicant_trips:
+            raise HoldFile('No trips could be identified as belonging to the applicant.')
+        metadata = {}
+        for trip in applicant_trips:
+            server_cards = server_trips.get(trip['id'], {}).get('attachments') or []
+            by_id = {str(a['id']): a for a in server_cards if isinstance(a, dict) and a.get('id') is not None}
+            if set(by_id) - {a['id'] for a in trip['attachments']}:
+                raise HoldFile(f"Applicant trip {trip['id']} has attachments missing from the checked inventory.")
+            metadata[trip['id']] = by_id
+
         bank_core = lambda value: ' '.join(w for w in norm(value).split() if w not in {'plc', 'limited', 'ltd'})
         for field in fields:
             family = field_family(field['label'])
             if family == 'unknown':
                 raise HoldFile('Unknown bank field; no automatic mapping rule: ' + field['label'])
-            candidates = [t for t in trips if norm(t['concern']).startswith('applicant s ')]
-            kind = 'house' if family == 'residence' else 'bank' if family in {'statement', 'authorization'} else 'office'
-            candidates = [t for t in candidates if kind in norm(t['concern']) or (kind == 'office' and 'business' in norm(t['concern']))]
+            if family in {'declaration', 'signature'}:
+                candidates = applicant_trips
+            else:
+                kinds = ({'house', 'residence', 'residential'} if family == 'residence' else
+                         {'bank', 'banking'} if family in {'statement', 'authorization'} else {'office', 'business'})
+                candidates = [t for t in applicant_trips if kinds.intersection(norm(t['concern']).split())]
+            account_hints: set[str] = set()
             if family in {'statement', 'authorization'}:
                 bank_hints = [bank_core(part) for part in re.findall(r'\(([^()]*)\)', field['label']) if 'bank' in norm(part)]
                 account_hints = {re.sub(r'\D', '', n) for n in re.findall(r'\d[\d \-]{6,}\d', field['label'])}
@@ -1057,53 +1356,89 @@ class VerifyPortal:
                         continue
                     filtered.append(trip)
                 candidates = filtered
-            if len(candidates) != 1:
-                raise HoldFile('No unique source trip/bank/account match for ' + field['label'] + '; mapping held automatically.')
-            trip = candidates[0]
-            self.open_trip(trip['id'])
-            cards = self.cards()
+                if len(candidates) != 1:
+                    raise HoldFile('No unique source trip/bank/account match for ' + field['label'] + '; mapping held automatically.')
             label = {'residence': 'APPLICANT RESIDENCE', 'business': 'APPLICANT OFFICE',
                      'office': 'APPLICANT OFFICE', 'signature': 'APPLICANT SIGN', 'statement': 'BANK STATEMENT'}.get(family)
             evidence = []
             if label:
-                chosen = [a for a, _ in cards if a['label'].upper() == label]
-                if not chosen or (family == 'signature' and len(chosen) != 1):
+                labeled = [(t, [a for a in t['attachments'] if a['label'].upper() == label]) for t in candidates]
+                labeled = [(t, attachments) for t, attachments in labeled if attachments]
+                if len(labeled) != 1 or (family == 'signature' and len(labeled[0][1]) != 1):
                     raise HoldFile('Missing/ambiguous source attachment labels for ' + field['label'])
+                trip, chosen = labeled[0]
+                match_count = len(chosen)
             else:
                 if self.ocr is None:
                     raise StopDay('Local OCR must be available for content-based automatic mapping.')
-                metadata = {str(a.get('id')): a for a in server_trips.get(trip['id'], {}).get('attachments', [])}
-                account = server_trips.get(trip['id'], {}).get('bank_account') or {}
-                chosen = []
-                for attachment, card in cards:
-                    # Office LOI is a fixed bucket. Bank letter candidates can have any label.
-                    if family in {'declaration', 'salary', 'payslip'} and norm(attachment['label']) not in {
-                        'loi', 'salary certificate', 'pay slip', 'payslip', 'self income declaration', 'self declaration'}:
-                        continue
-                    source = metadata.get(attachment['id'], {})
-                    url = source.get('url') or source.get('file_url')
-                    if not url and card.locator('img').count() == 1:
-                        url = card.locator('img').get_attribute('src')
+                # Read the actual attachments, including generically labelled cards.
+                # The matched report and trip already establish the applicant.
+                ocr_cards = [(t, a) for t in candidates for a in t['attachments']]
+                if not ocr_cards:
+                    raise HoldFile(f"No attachments on the applicant's eligible Verify trips for {field['label']}; OCR did not run.")
+                accepted_families = {'loi', 'salary'} if family == 'loi_or_salary' else {family}
+                matches = []
+                unreadable = 0
+                bank_context_blocked = 0
+                for candidate_trip, attachment in ocr_cards:
+                    trip_id = candidate_trip['id']
+                    source = metadata[trip_id].get(attachment['id'], {})
+                    url = ocr_asset_url(source)
                     if not url:
-                        raise HoldFile('A document candidate lacks an original OCR asset URL; mapping held.')
-                    decision = self.ocr.read(self.context, url, directory,
-                                             (self.file_no, trip['id'], attachment['id']), job.applicant,
-                                             str(account.get('account_number') or ''),
-                                             str(account.get('bank_name') or '') if family == 'authorization' else '')
-                    if decision['family'] == family:
-                        chosen.append(attachment)
-                        evidence.append({'attachment_id': attachment['id'], **decision})
-                # Separate matching images may be unrelated certificates/periods. Do not merge blindly.
-                if len(chosen) != 1:
-                    raise HoldFile('OCR did not identify one unambiguous complete ' + family + ' document; held without a mapping prompt.')
-            mapping = {'field_id': field['id'], 'bank_label': field['label'], 'family': family,
+                        self.open_trip(trip_id)
+                        cards = [card for entry, card in self.cards() if entry == attachment]
+                        if len(cards) == 1:
+                            url = ocr_asset_url(source, cards[0])
+                    if not url:
+                        unreadable += 1
+                        continue
+                    bank_account = (server_trips.get(trip_id, {}).get('bank_account') or {}) if family == 'authorization' else {}
+                    try:
+                        decision = self.ocr.read(self.context, url, directory, (self.file_no, trip_id, attachment['id']),
+                                                 account=str(bank_account.get('account_number') or '') if account_hints else '',
+                                                 bank_name=str(bank_account.get('bank_name') or ''))
+                    except HoldFile:
+                        unreadable += 1
+                        continue
+                    if decision['family'] in accepted_families:
+                        matches.append((candidate_trip, attachment, decision))
+                    elif decision.get('content_family') in accepted_families:
+                        bank_context_blocked += 1
+                if unreadable:
+                    self.journal.log('OCR_UNREADABLE', f"{field['label']}: {unreadable} of {len(ocr_cards)} attachment(s) could not be read.")
+                if not matches:
+                    if bank_context_blocked:
+                        raise HoldFile(f"OCR identified {bank_context_blocked} candidate(s) for {field['label']}, but the required bank or account details did not match.")
+                    raise HoldFile(f"OCR checked {len(ocr_cards) - unreadable} of {len(ocr_cards)} attachment(s) across the eligible Verify trips but none matched the document type for {field['label']}.")
+                match_count = len(matches)
+                if match_count > 1:
+                    if family not in OFFICE_INCOME_FIELDS:
+                        raise HoldFile(f"OCR found {match_count} matching attachments for {field['label']}; held rather than choosing one or merging them.")
+                    # For a combined field prefer a certificate to an LOI. For
+                    # the same type prefer Office to Business, then clearer OCR.
+                    # Stable IDs break ties without making claims about dates.
+                    matches.sort(key=lambda match: (
+                        match[2]['family'] != 'salary',
+                        'office' not in norm(match[0]['concern']).split(),
+                        match[2].get('reason') != 'explicit document heading',
+                        -match[2].get('scores', {}).get(match[2]['family'], 0),
+                        -match[2].get('word_confidence', 0),
+                        str(match[0]['id']), str(match[1]['id']),
+                    ))
+                trip, attachment, decision = matches[0]
+                chosen = [attachment]
+                evidence = [{'attachment_id': attachment['id'], **decision}]
+            mapped_family = evidence[0]['family'] if evidence else family
+            method = 'local_content_ocr' if evidence else 'exact_trip_attachment_rule'
+            mapping = {'field_id': field['id'], 'bank_label': field['label'], 'family': mapped_family,
                        'trip_id': trip['id'], 'attachment_ids': [a['id'] for a in chosen],
                        'attachment_labels': [a['label'] for a in chosen],
-                       'standalone': family in {'declaration', 'salary', 'payslip', 'authorization'},
-                       'mapping_method': 'local_content_ocr' if evidence else 'exact_trip_attachment_rule',
-                       'ocr_evidence': evidence}
+                       'standalone': mapped_family in {'loi', 'declaration', 'salary', 'payslip', 'authorization'},
+                       'mapping_method': method, 'matching_attachment_count': match_count, 'ocr_evidence': evidence}
             mappings.append(mapping)
-            self.journal.log('AUTO_MAP', f"{field['label']} -> trip {trip['id']}, {len(chosen)} attachment(s), {mapping['mapping_method']}")
+            if evidence and match_count > 1:
+                self.journal.log('AUTO_PICK', f"{field['label']}: selected attachment {chosen[0]['id']} from {match_count} document-type matches.")
+            self.journal.log('AUTO_MAP', f"{field['label']} -> trip {trip['id']}, {len(chosen)} attachment(s), {method}: {mapped_family}")
         return mappings
 
     def saved_download(self, job: Job, mapping: dict, trips: list[dict], directory: Path) -> Path:
@@ -1119,9 +1454,11 @@ class VerifyPortal:
         baseline_semantic = semantic_trip(baseline)
         baseline_ui = form_snapshot(self.modal)
         cards = self.cards()
-        all_current_ids = {a["id"] for a, _ in cards}
-        desired = set(mapping["attachment_ids"])
-        if not desired or not desired.issubset(all_current_ids):
+        current_labels = {a['id']: a['label'] for a, _ in cards}
+        all_current_ids = set(current_labels)
+        expected_labels = dict(zip(mapping['attachment_ids'], mapping['attachment_labels'], strict=True))
+        desired = set(expected_labels)
+        if not desired or any(current_labels.get(item) != label for item, label in expected_labels.items()):
             raise HoldFile("Attachments changed after mapping.")
         persisted_ids = self.server.get("selected_attachment_ids") or []
         if not isinstance(persisted_ids, list):
@@ -1213,8 +1550,12 @@ def field_family(label: str) -> str:
     if "pay slip" in label or "payslip" in label:
         return "payslip"
     if "salary certificate" in label:
+        if "letter of introduction" in label or "loi" in label.split():
+            return "loi_or_salary"
         return "salary"
-    if "declaration" in label or label in {"loi", "letter of introduction"}:
+    if label in {"loi", "letter of introduction"}:
+        return "loi"
+    if "declaration" in label:
         return "declaration"
     if any(word in label for word in ("passport", "signature", "applicant photo")):
         return "signature"
@@ -1282,7 +1623,7 @@ def page_ranges(answer: str, total: int) -> list[int]:
     return result
 
 
-def prepare_pdf(raw: Path, mapping: dict, source_file: str, job: Job, directory: Path) -> dict:
+def prepare_pdf(raw: Path, mapping: dict, source_file: str, job: Job, directory: Path, *, require_review: bool = True) -> dict:
     preview_dir = directory / "previews"
     selected = raw
     with pdf.open(raw) as source:
@@ -1340,6 +1681,9 @@ def prepare_pdf(raw: Path, mapping: dict, source_file: str, job: Job, directory:
     item = {**mapping, "path": str(final), "raw": str(raw), "bytes": final.stat().st_size, "pages": count,
             "sha256": digest(final), "compression": method, "visual_reviewed": False}
     print(f"\nFINAL PDF: {final}\nPreviews: {preview_dir}\nSize: {item['bytes']} bytes; pages: {count}")
+    if not require_review:
+        print('Prepared locally; this PDF is not approved for bank upload.')
+        return item
     if not confirm("Open/review every page. Are identity, all attachments, readability, orientation, and required applicant photo/signature/stamp correct?"):
         raise HoldFile("PDF visual review was declined. No upload authorized.")
     if digest(final) != item["sha256"]:
@@ -1350,20 +1694,24 @@ def prepare_pdf(raw: Path, mapping: dict, source_file: str, job: Job, directory:
 
 def run_live(args: argparse.Namespace, playwright_factory: Any) -> int:
     cfg = Config.load()
-    target = date.fromisoformat(args.date) if args.date else today_dhaka()
+    serial = args.serial
+    scope = f"City Bank My Q, {serial} only" if serial else "City Bank My Q (no Request Date filter)"
     mode = args.mode
     if mode is None:
+        print(f"Scope: {scope}")
         print("1. Inspect only (no Verify Save, downloads or bank uploads) [default]\n2. Prepare PDFs (writes Verify attachment selections)\n3. Prepare + upload reviewed PDFs (never City Bank Save)")
         choice = prompt("Choose 1, 2 or 3; Enter = 1:")
         mode = {"": "inspect", "1": "inspect", "2": "prepare", "3": "run"}.get(choice)
         if mode is None:
             raise StopDay("Invalid startup choice; nothing started.")
-    print(f"DAILY RUNNER {VERSION}\nScope: Request Date {target.isoformat()} in Asia/Dhaka; mode={mode}\nCITY BANK SAVE IS NEVER PERMITTED. Mapping uses local OCR; no external AI/OCR service.")
-    if not confirm("Confirm all files returned for this date are operator-authorized and this is a bank-approved network?"):
+    print(f"DAILY RUNNER {VERSION}\nScope: {scope}; mode={mode}\nCITY BANK SAVE IS NEVER PERMITTED. Mapping uses local OCR; no external AI/OCR service.")
+    authorization = (f"Confirm {serial} is operator-authorized and this is a bank-approved network" if serial else
+                     "Confirm the My Q requests in scope, including older dates, are operator-authorized and this is a bank-approved network")
+    if mode != 'inspect':
+        authorization += "; authorize saving only the selected attachment choices in Verify"
+    if not confirm(authorization + '?'):
         return 0
-    if mode != "inspect" and not confirm("This mode will Save selected attachments in Verify without intentionally editing report data. Authorize source preparation?"):
-        return 0
-    journal = Journal(ROOT / "runs" / "daily" / target.isoformat())
+    journal = Journal(ROOT / "runs" / "daily" / today_dhaka().isoformat())  # Log date only.
     ocr = LocalOCR(cfg, journal) if mode != 'inspect' else None
     with playwright_factory() as p:
         try:
@@ -1372,21 +1720,27 @@ def run_live(args: argparse.Namespace, playwright_factory: Any) -> int:
             raise StopDay("Chromium could not start. Run python -m playwright install chromium and use a desktop/display session.") from None
         bank = BankPortal(browser, cfg, journal)
         source = None
+        jobs = None
         try:
             bank.login()
-            jobs = bank.discover(target)
-            atomic_json(journal.directory / "discovery.json", {"date": target.isoformat(), "timezone": "Asia/Dhaka", "jobs": [asdict(j) for j in jobs]})
-            bank.install_upload_guard()
             processed = 0
+            if serial:
+                jobs = iter((bank.find_requested_job(serial),))
+            else:
+                jobs = bank.discover(can_continue=lambda: args.limit is None or processed < args.limit)
+            bank.install_upload_guard()
             for index, job in enumerate(jobs, 1):
-                journal.log("FILE", f"[{index}/{len(jobs)}] {job.serial} | {job.applicant}")
+                journal.log("FILE", f"[page {bank.queue_current_page}/{bank.queue_pages}; file {index}/{bank.queue_total}] {job.serial} | {job.applicant}")
                 decision = mis_decision(job.mis, job.colors)
                 if decision == "SKIPPED_RECEIVED_FULL":
                     journal.update(job, status=decision, in_progress=False)
                     journal.log("SKIPPED", "MIS Received (Full), green")
                     continue
                 if journal.blocked_resume(job):
-                    journal.log("SKIPPED", "Existing upload/source attempt or completed checkpoint: reconcile manually; no automatic retry")
+                    reason = "Existing upload/source attempt or completed checkpoint: reconcile manually; no automatic retry"
+                    if not journal.get(job):
+                        journal.update(job, status="SKIPPED_CHECKPOINT", reason=reason, in_progress=False)
+                    journal.log("SKIPPED", reason)
                     continue
                 if decision != "ELIGIBLE":
                     journal.update(job, status="NEEDS_REVIEW", reason="Unclear/nonblank MIS status", in_progress=False)
@@ -1399,7 +1753,7 @@ def run_live(args: argparse.Namespace, playwright_factory: Any) -> int:
                 for name in ("downloads", "previews", "final"):
                     (directory / name).mkdir(parents=True, exist_ok=True, mode=0o700)
                 journal.update(job, status="INSPECTING", directory=str(directory), in_progress=mode != "inspect", reason="",
-                               items=[], mappings=[], fields=[], source_file=None)
+                               items=[], mappings=[], fields=[], source_file=None, verify_status=None)
                 try:
                     fields = bank.open_fields(job)
                     journal.update(job, fields=fields)
@@ -1411,16 +1765,17 @@ def run_live(args: argparse.Namespace, playwright_factory: Any) -> int:
                         source = VerifyPortal(browser, cfg, journal, ocr)
                         source.login()
                     trips = source.open_report(job)
-                    mappings = source.auto_mapping(fields, trips, job, directory)
-                    journal.update(job, source_file=source.file_no, mappings=mappings)
+                    journal.update(job, source_file=source.file_no, verify_status="Finished")
+                    mappings = source.auto_mapping(fields, trips, directory)
+                    journal.update(job, mappings=mappings)
                     if len(mappings) != len(fields):
                         raise HoldFile("Required package mapping is incomplete.")
-                    journal.log('AUTO_MAP', f"{job.serial}: all {len(mappings)} fields mapped; no manual mapping requested")
+                    journal.log('MAP', f"{job.serial}: all {len(mappings)} fields mapped automatically")
                     items = []
                     for position, mapping in enumerate(mappings, 1):
                         journal.log("PREPARE", f"{position}/{len(mappings)} {mapping['bank_label']} from trip {mapping['trip_id']}")
                         raw = source.saved_download(job, mapping, trips, directory)
-                        item = prepare_pdf(raw, mapping, source.file_no, job, directory)
+                        item = prepare_pdf(raw, mapping, source.file_no, job, directory, require_review=mode == 'run')
                         items.append(item)
                         journal.update(job, items=items)
                         atomic_json(directory / "manifest.json", journal.get(job))
@@ -1428,6 +1783,13 @@ def run_live(args: argparse.Namespace, playwright_factory: Any) -> int:
                     if mode == "run":
                         bank.upload(job, items, directory)
                     journal.log("DONE", f"{job.serial}: {journal.get(job)['status']}; City Bank Save not clicked")
+                except VerifyNotFinished as error:
+                    processed -= 1  # An unfinished Verify report does not consume --limit.
+                    status = "SKIPPED_VERIFY_NOT_FINISHED"
+                    journal.update(job, status=status, verify_status=error.status, reason=str(error), in_progress=False)
+                    journal.log(status, f"{error} Returning to the City Bank queue.")
+                    bank.page.bring_to_front()
+                    bank.close_ur()
                 except HoldFile as error:
                     record = journal.get(job)
                     attempts = record.get("uploads", [])
@@ -1462,6 +1824,9 @@ def run_live(args: argparse.Namespace, playwright_factory: Any) -> int:
             journal.log("SUMMARY", f"Results: {journal.directory / 'summary.csv'} ; checkpoint: {journal.path}")
             return 0
         finally:
+            close_jobs = getattr(jobs, 'close', None)
+            if callable(close_jobs):
+                close_jobs()  # Closing an unfinished page iterator never advances it.
             journal.summary()
             browser.close()
 
@@ -1470,16 +1835,11 @@ def run_live(args: argparse.Namespace, playwright_factory: Any) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--mode", choices=("inspect", "prepare", "run"))
-    parser.add_argument("--date", help="Request Date YYYY-MM-DD; default today in Asia/Dhaka")
+    parser.add_argument("--serial", type=requested_serial, help="Only process this full or abbreviated My Q file serial")
     parser.add_argument("--limit", type=int, help="Maximum eligible files to process after skips")
     args = parser.parse_args()
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be positive")
-    if args.date:
-        try:
-            date.fromisoformat(args.date)
-        except ValueError:
-            parser.error("--date must be YYYY-MM-DD")
     try:
         factory = dependencies()
         return run_live(args, factory)
