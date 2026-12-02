@@ -240,6 +240,20 @@ class DailyRunnerMappingTests(unittest.TestCase):
         ])
         portal.ocr.read.assert_not_called()
 
+    def test_branch_conflict_on_a_mapped_bank_trip_holds_the_whole_request_before_any_save(self):
+        portal = self.make_trip_portal(
+            ('office-1', "Applicant's Office Visit", [('APPLICANT OFFICE', '')]),
+            ('bank-3', "Applicant's Bank Verification", [('BANK STATEMENT', '')]),
+        )
+        bank = portal.server['trips'][1]
+        bank['bank_account'] = {'bank_name': 'Example Bank PLC', 'branch_name': 'Gulshan'}
+        bank['question_answers'] = {'branch_name': {'answers': {'branch_name': 'Gulshan Branch'}}}
+        fields = [{'id': '0', 'label': 'Business Address with Photo'}, {'id': '1', 'label': 'Bank Statement (Example Bank PLC)'}]
+        with self.assertRaisesRegex(HoldFile, 'Branch Name'):
+            VerifyPortal.auto_mapping(portal, fields, portal.trips, Path('unused'))
+        bank['bank_account']['branch_name'] = 'Gulshan Branch'
+        self.assertEqual(len(VerifyPortal.auto_mapping(portal, fields, portal.trips, Path('unused'))), 2)
+
     def test_conflicting_document_types_remain_held(self):
         result, _ = decide_ocr_readings([(SALARY, 85, ["auto"]), (PAYSLIP, 82, ["sparse"])])
         self.assertEqual(result["family"], "unknown")
@@ -306,6 +320,26 @@ class PDFPreparationTests(unittest.TestCase):
             for item in items:
                 self.assertFalse(item["visual_reviewed"])
                 self.assertEqual(item["pages"], 1)
+
+    def test_standalone_accepts_verify_applicant_heading_but_not_other_people_or_types(self):
+        mapping = {"field_id": "1", "family": "loi", "trip_id": "123", "standalone": True, "attachment_labels": ["LOI"]}
+        job = SimpleNamespace(suffix="0002", applicant="Casey Example")
+        for heading, held in (("Applicant LOI", False), ("Co-Applicant LOI", True), ("Applicant Office", True)):
+            with self.subTest(heading=heading), tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                for name in ("downloads", "final", "previews"):
+                    (folder / name).mkdir()
+                raw = folder / "downloads" / "native.pdf"
+                with pymupdf.open() as doc:
+                    doc.new_page().insert_text((50, 50), "Verification Report")
+                    doc.new_page().insert_text((50, 50), f"Trip 123\nAttachment - {heading}")
+                    doc.save(raw)
+                with patch.multiple("daily_runner", pdf=pymupdf), redirect_stdout(io.StringIO()):
+                    if held:
+                        with self.assertRaisesRegex(HoldFile, "unrelated attachment types"):
+                            prepare_pdf(raw, mapping, "source-100", job, folder, require_review=False)
+                    else:
+                        self.assertEqual(prepare_pdf(raw, mapping, "source-100", job, folder, require_review=False)["pages"], 1)
 
     def test_upload_preparation_still_requires_pdf_review(self):
         with tempfile.TemporaryDirectory() as tmp:

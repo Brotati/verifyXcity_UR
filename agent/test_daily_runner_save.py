@@ -132,6 +132,19 @@ class VerifySaveButtonTests(unittest.TestCase):
         self.portal.modal.get_by_role('switch').evaluate('el => el.setAttribute("aria-checked", "false")')
         self.assertNotEqual(runner.form_snapshot(self.portal.modal), before)
 
+    def test_form_comparison_ignores_answer_row_ids_that_verify_save_regenerates(self):
+        form = '''<div role="dialog">
+              <input type="radio" name="type_of_profession-{id}" value="service" {service}>
+              <input type="radio" name="type_of_profession-{id}" value="business" {business}>
+              <input id="business_service_length-{id}_years" value="5">
+            </div>'''
+        self.page.set_content(form.format(id=9549761, service='checked', business=''))
+        before = runner.form_snapshot(self.portal.modal)
+        self.page.set_content(form.format(id=9562003, service='checked', business=''))
+        self.assertEqual(runner.form_snapshot(self.portal.modal), before)
+        self.page.set_content(form.format(id=9562003, service='', business='checked'))
+        self.assertNotEqual(runner.form_snapshot(self.portal.modal), before)
+
     def test_waits_through_loading_and_intermediate_values_after_reload(self):
         self.page.set_content('''<div role="dialog"><textarea name="remarks">expected</textarea></div>''')
         before = self.portal.stable_form_snapshot(timeout=2)
@@ -206,6 +219,19 @@ class VerifySaveCheckpointTests(unittest.TestCase):
         self.portal.page.expect_response.assert_not_called()
         self.portal.page.evaluate.assert_not_called()
         self.assertIsNone(self.portal.save_expectation)
+
+    def test_branch_answer_that_differs_from_bank_account_holds_before_save(self):
+        # Verify's Save copies the Branch Name answer into the bank account, so a mismatch would be overwritten.
+        trip = self.portal.server['trips'][0]
+        trip['question_answers'] = {'branch_name': {'answers': {'branch_name': 'Gulshan Branch'}}}
+        for branch, held in (('Gulshan', True), ('Gulshan Branch', False)):
+            with self.subTest(branch=branch):
+                trip['bank_account'] = {'id': 1, 'bank_name': 'Example Bank', 'branch_name': branch, 'task_id': 9}
+                self.portal.ready_selection_save_button = Mock(side_effect=runner.HoldFile('preflight reached'))
+                with self.assertRaisesRegex(runner.HoldFile, 'Branch Name' if held else 'preflight reached'):
+                    self.save()
+                self.portal.journal.update.assert_not_called()
+                self.portal.page.expect_response.assert_not_called()
 
     def test_reports_click_and_response_timeouts_separately_and_keeps_attempt_uncertain(self):
         @contextmanager

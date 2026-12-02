@@ -209,7 +209,7 @@ class VerifyGuardTests(unittest.TestCase):
         for change, reason in (({'remarks': 'private note'}, 'protected field did not match: remarks'),
                                ({'private extra key': 'private value'}, 'unexpected outcome fields'),
                                ({'attachment_ids': ['private ID']}, 'request attachment selection did not match the checked cards: '
-                                'checked 1, request entries 1, missing 1, extra 1 (0 already saved on other trips), duplicates 0')):
+                                'checked 1, request entries 1, missing 1, extra 1 (0 of 0 already saved on other trips), duplicates 0')):
             with self.subTest(reason=reason):
                 portal = self.make_portal()
                 portal.save_expectation = {'trip': '1', 'application': '2', 'ids': {'3'}, 'protected': expected, 'used': False}
@@ -219,6 +219,23 @@ class VerifyGuardTests(unittest.TestCase):
                 route.fallback.assert_not_called()
                 portal.journal.log.assert_called_with('VERIFY_SAVE_BLOCK_REASON', reason)
                 self.assertNotIn('private', str(portal.journal.log.call_args_list))
+
+    def test_bank_account_block_names_differing_keys_without_values(self):
+        account = {'id': 7, 'bank_name': 'private bank', 'account_number': '0123456789', 'task_id': 9}
+        expected = {'answers': {}, 'remarks': '', 'internal_remarks': '', 'external_remarks': '',
+                    'is_verified': 1, 'bank_accounts': runner.protected_bank(account)}
+        payload = {'answers': {}, 'is_verified': 1,
+                   'bank_accounts': {'id': '7', 'bank_name': 'private bank', 'account_number': '0123456789'}}
+        reason = runner.protected_save_difference(payload, expected)
+        self.assertEqual(reason, 'protected field did not match: bank_accounts (id: type int->str)')
+        self.assertNotIn('private', reason)
+        # Verify's Save omits task_id; only an absent key is tolerated, never a null or different link.
+        unchanged = {'id': 7, 'bank_name': 'private bank', 'account_number': '0123456789'}
+        self.assertIsNone(runner.protected_save_difference(payload | {'bank_accounts': unchanged}, expected))
+        for task_id, kind in ((None, 'type int->NoneType'), (8, 'value changed')):
+            with self.subTest(task_id=task_id):
+                self.assertEqual(runner.protected_save_difference(payload | {'bank_accounts': unchanged | {'task_id': task_id}}, expected),
+                                 f'protected field did not match: bank_accounts (task_id: {kind})')
 
     def test_unexpected_post_disables_an_otherwise_valid_selection_save(self):
         payload = {"trip_id": 1, "application_id": 2, "attachment_ids": ["3"], "answers": {}, "is_verified": 1}
@@ -241,6 +258,24 @@ class VerifyGuardTests(unittest.TestCase):
                     route.abort.assert_not_called()
                     route.fallback.assert_called_once_with()
                     self.assertTrue(portal.save_expectation["used"])
+
+
+class SemanticDifferenceTests(unittest.TestCase):
+    def test_names_changed_fields_and_change_kind_without_values(self):
+        before = {"answers": {"salary": {"amount": "50000 secret"}, "address": {"yes": "yes"}, "gone": {"x": "1"}},
+                  "remarks": "Visited office.\nMet manager.", "is_verified": 1, "status": 5,
+                  "bank_account": None, "concern": None, "type": "OFFICE", "external_remarks": "private note"}
+        after = {"answers": {"salary": {"amount": "60000 secret"}, "address": {"yes": "Yes"}, "new": {"y": None}},
+                 "remarks": "Visited office. Met manager.", "is_verified": 1, "status": 5,
+                 "bank_account": None, "concern": None, "type": "OFFICE", "external_remarks": None}
+        detail = runner.semantic_difference(before, after)
+        for expected in ("answers.salary.amount: text changed, length 12->12", "answers.address.yes: case-only",
+                         "answers.gone: removed", "answers.new: added", "remarks: whitespace-only",
+                         "external_remarks: type str->NoneType"):
+            self.assertIn(expected, detail)
+        for private in ("secret", "manager", "private", "Visited"):
+            self.assertNotIn(private, detail)
+        self.assertEqual(runner.semantic_difference(before, dict(before)), [])
 
 
 class BankQueueTests(unittest.TestCase):

@@ -947,8 +947,14 @@ def protected_save_difference(payload: dict, expected: dict) -> str | None:
         if key.endswith('remarks'):
             value = source_text(value)
         elif key == 'bank_accounts':
+            sent = value
             value = protected_bank(value)
+            # Verify's own Save omits the trip link; treat only an absent task_id as unchanged.
+            if isinstance(value, dict) and 'task_id' not in sent and isinstance(expected[key], dict):
+                value['task_id'] = expected[key].get('task_id')
         if value != expected[key]:
+            if isinstance(value, dict) and isinstance(expected[key], dict):
+                return f'protected field did not match: {key} ({"; ".join(semantic_difference(expected[key], value))})'
             return f'protected field did not match: {key}'
     return None
 
@@ -1000,6 +1006,47 @@ def semantic_trip(trip: dict) -> dict:
             "concern": trip.get("concern"), "type": trip.get("type")}
 
 
+BANK_BRANCH_CONFLICT = ("The trip's Branch Name answer differs from its bank-account branch; Verify Save would overwrite "
+                        "the bank branch. Reconcile it in Verify first; no Save was sent.")
+
+
+def bank_branch_conflict(trip: dict) -> bool:
+    """Verify's Save copies the trip's Branch Name answer into its bank account; true when that would change the branch."""
+    answer = ((trip.get("question_answers") or {}).get("branch_name") or {}).get("answers", {}).get("branch_name")
+    account = trip.get("bank_account")
+    return isinstance(account, dict) and answer is not None and answer != account.get("branch_name")
+
+
+def change_kind(old: Any, new: Any) -> str:
+    if type(old) is not type(new):
+        return f"type {type(old).__name__}->{type(new).__name__}"
+    if isinstance(old, str):
+        if old.split() == new.split():
+            return "whitespace-only"
+        if old.casefold() == new.casefold():
+            return "case-only"
+        return f"text changed, length {len(old)}->{len(new)}"
+    if isinstance(old, list):
+        return f"list changed, length {len(old)}->{len(new)}"
+    return "value changed"
+
+
+def semantic_difference(before: dict, after: dict, prefix: str = "") -> list[str]:
+    """Name each differing key path and the kind of change; never the values (they hold report data)."""
+    changes = []
+    for key in sorted(set(before) | set(after), key=str):
+        path = f"{prefix}{key}"
+        if key not in after:
+            changes.append(f"{path}: removed")
+        elif key not in before:
+            changes.append(f"{path}: added")
+        elif isinstance(before[key], dict) and isinstance(after[key], dict):
+            changes += semantic_difference(before[key], after[key], path + ".")
+        elif before[key] != after[key]:
+            changes.append(f"{path}: {change_kind(before[key], after[key])}")
+    return changes
+
+
 FormSnapshot = dict[tuple[str, str, str, str], list[str | bool | list[str] | None]]
 
 
@@ -1013,10 +1060,12 @@ def form_snapshot(modal: Any) -> FormSnapshot | None:
               e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden')) return [];
           return [...el.querySelectorAll('input:not([type=checkbox]),textarea,select,[role=switch]')].map(e=>{
             const type = e.getAttribute('role') === 'switch' ? 'switch' : e.type;
-            const name = e.getAttribute('name');
+            // Verify names/ids controls question-answerRowId[_part]; Save re-creates answer rows, so drop the row ID.
+            const stable = value => (value || '').replace(/-\\d+(?=_|$)/, '');
+            const name = stable(e.getAttribute('name'));
             const label = (e.getAttribute('aria-label') || [...(e.labels || [])]
               .map(l => l.textContent).join(' ')).trim().replace(/\\s+/g, ' ');
-            const id = /^(:r[\\da-z]+:|_r_[\\da-z]+_)$/i.test(e.id) ? '' : e.id;
+            const id = /^(:r[\\da-z]+:|_r_[\\da-z]+_)$/i.test(e.id) ? '' : stable(e.id);
             const key = [type, name ? 'name' : label ? 'label' : id ? 'id' : 'anonymous',
               name || label || id, type === 'radio' ? e.value : ''];
             const value = type === 'switch' ? (e.getAttribute('aria-checked') ?? e.checked ?? null)
@@ -1761,6 +1810,9 @@ class VerifyPortal:
             if evidence and match_count > 1:
                 self.journal.log('AUTO_PICK', f"{field['label']}: selected attachment {chosen[0]['id']} from {match_count} document-type matches.")
             self.journal.log('AUTO_MAP', f"{field['label']} -> trip {trip['id']}, {len(chosen)} attachment(s), {method}: {mapped_family}")
+        # Hold the whole request before the first Save rather than partway through it.
+        if any(bank_branch_conflict(server_trips.get(m['trip_id'], {})) for m in mappings):
+            raise HoldFile(BANK_BRANCH_CONFLICT)
         return mappings
 
     def ready_selection_save_button(self) -> Any:
@@ -1883,6 +1935,8 @@ class VerifyPortal:
         baseline = next((t for t in self.server.get("trips", []) if str(t.get("id")) == trip_id), None)
         if baseline is None:
             raise HoldFile("Cannot snapshot the selected source trip before Save.")
+        if bank_branch_conflict(baseline):
+            raise HoldFile(BANK_BRANCH_CONFLICT)
         baseline_semantic = semantic_trip(baseline)
         baseline_ui = self.stable_form_snapshot()
         if reviewed_form is not None and self.recovery_form_state(trip_id, form=baseline_ui) != reviewed_form:
@@ -1975,6 +2029,14 @@ class VerifyPortal:
         if (after is None or semantic_trip(after) != baseline_semantic
                 or source_text(self.server.get('external_remarks')) != protected['external_remarks']
                 or source_text(self.server.get('internal_remarks')) != protected['internal_remarks']):
+            if after is None:
+                changed = [f'trip {trip_id}: missing after reload']
+            else:
+                remarks = lambda source: {key: source_text(source.get(key)) for key in ('external_remarks', 'internal_remarks')}
+                changed = semantic_difference({**baseline_semantic, **{k: protected[k] for k in ('external_remarks', 'internal_remarks')}},
+                                              {**semantic_trip(after), **remarks(self.server)})
+            self.journal.update(job, source_changed_fields=changed)
+            self.journal.log('VERIFY_CHANGED_FIELDS', f'trip {trip_id}: ' + '; '.join(changed))
             raise StopDay('Substantive Verify report data changed after Save; stop and investigate, do not auto-revert.')
         self.open_trip(trip_id)
         self.stable_form_snapshot(baseline_ui)
@@ -2123,7 +2185,8 @@ def prepare_pdf(raw: Path, mapping: dict, source_file: str, job: Job, directory:
     with pdf.open(raw) as source:
         print(f"Generated source: {raw} ({len(source)} pages)")
         if mapping["standalone"]:
-            allowed = {norm(label) for label in mapping['attachment_labels']}
+            # Verify's PDF heads a card labelled "LOI" as "Applicant LOI"; other people's prefixes stay unrelated.
+            allowed = {prefix + norm(label) for label in mapping['attachment_labels'] for prefix in ('', 'applicant ')}
             first_attachment = None
             for index, page in enumerate(source):
                 if index == 0:
