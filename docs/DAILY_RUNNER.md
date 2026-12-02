@@ -141,7 +141,7 @@ This is a real source write. Inspect mode does not permit it. City Bank Save is 
 
 The original native generated PDF is retained. Missing attachment pages/identity evidence blocks the file; raw images are never substituted to fabricate a form.
 
-For standalone documents, the runner identifies attachment pages in the native download and excludes the report cover. It holds output it cannot identify safely. The original is retained.
+For standalone documents (LOI, salary certificate, payslip, declaration, authorization letter), the runner keeps the Barikoi-generated report page for the trip as page 1, followed only by the requested attachment pages. It holds output it cannot identify safely, and checks that the file number and applicant appear in the final PDF. The original is retained.
 
 Every prepared PDF must be below **1,000,000 bytes**, renderable and page-complete, with relevant identity text preserved. Prepare mode writes PDFs and previews without asking for approval, and does not mark them as cleared for upload.
 

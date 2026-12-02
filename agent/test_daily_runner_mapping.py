@@ -274,7 +274,7 @@ class PDFPreparationTests(unittest.TestCase):
                     (folder / name).mkdir()
                 raw = folder / "downloads" / "native.pdf"
                 with pymupdf.open() as doc:
-                    doc.new_page().insert_text((50, 50), "Verification Report")
+                    doc.new_page().insert_text((50, 50), "Verification Report source-100 Casey Example")
                     doc.new_page().insert_text((50, 50), "Trip 123\nAttachment: WITHDRAW LETTER")
                     doc.save(raw)
                 approval = Mock(return_value=approved)
@@ -284,7 +284,7 @@ class PDFPreparationTests(unittest.TestCase):
                             prepare_pdf(raw, mapping, "source-100", job, folder)
                     else:
                         item = prepare_pdf(raw, mapping, "source-100", job, folder, require_review=require_review)
-                        self.assertEqual(item["pages"], 1)
+                        self.assertEqual(item["pages"], 2)
                         self.assertIs(item["visual_reviewed"], approved)
                 if require_review:
                     approval.assert_called_once()
@@ -309,7 +309,7 @@ class PDFPreparationTests(unittest.TestCase):
                     origin.mkdir()
                     raw = origin / "native.pdf"
                     with pymupdf.open() as doc:
-                        doc.new_page().insert_text((50, 50), "Verification Report")
+                        doc.new_page().insert_text((50, 50), "Verification Report source-100 Casey Example")
                         doc.new_page().insert_text((50, 50), f"Trip 123\nAttachment: LOI\n{text}")
                         doc.save(raw)
                     mapping = {"field_id": str(field_id), "family": family, "trip_id": "123",
@@ -319,7 +319,11 @@ class PDFPreparationTests(unittest.TestCase):
             self.assertEqual(len(list((folder / "final").glob("*.pdf"))), 2)
             for item in items:
                 self.assertFalse(item["visual_reviewed"])
-                self.assertEqual(item["pages"], 1)
+                # The Verify report page stays first, followed only by the requested attachment.
+                self.assertEqual(item["pages"], 2)
+                with pymupdf.open(item["path"]) as final:
+                    self.assertIn("Verification Report", final[0].get_text())
+                    self.assertIn("Attachment: LOI", final[1].get_text())
 
     def test_standalone_accepts_verify_applicant_heading_but_not_other_people_or_types(self):
         mapping = {"field_id": "1", "family": "loi", "trip_id": "123", "standalone": True, "attachment_labels": ["LOI"]}
@@ -331,7 +335,7 @@ class PDFPreparationTests(unittest.TestCase):
                     (folder / name).mkdir()
                 raw = folder / "downloads" / "native.pdf"
                 with pymupdf.open() as doc:
-                    doc.new_page().insert_text((50, 50), "Verification Report")
+                    doc.new_page().insert_text((50, 50), "Verification Report source-100 Casey Example")
                     doc.new_page().insert_text((50, 50), f"Trip 123\nAttachment - {heading}")
                     doc.save(raw)
                 with patch.multiple("daily_runner", pdf=pymupdf), redirect_stdout(io.StringIO()):
@@ -339,7 +343,7 @@ class PDFPreparationTests(unittest.TestCase):
                         with self.assertRaisesRegex(HoldFile, "unrelated attachment types"):
                             prepare_pdf(raw, mapping, "source-100", job, folder, require_review=False)
                     else:
-                        self.assertEqual(prepare_pdf(raw, mapping, "source-100", job, folder, require_review=False)["pages"], 1)
+                        self.assertEqual(prepare_pdf(raw, mapping, "source-100", job, folder, require_review=False)["pages"], 2)
 
     def test_upload_preparation_still_requires_pdf_review(self):
         with tempfile.TemporaryDirectory() as tmp:

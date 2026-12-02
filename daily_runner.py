@@ -2205,6 +2205,8 @@ def prepare_pdf(raw: Path, mapping: dict, source_file: str, job: Job, directory:
                 raise HoldFile('Cannot identify generated document pages automatically; no manual page mapping requested.')
             selected = raw.parent / "standalone.pdf"
             with pdf.open() as extracted:
+                # Keep Verify's generated report page for the trip, then only the requested attachment pages.
+                extracted.insert_pdf(source, from_page=0, to_page=0)
                 extracted.insert_pdf(source, from_page=first_attachment)
                 extracted.ez_save(selected)
     name = re.sub(r"[^A-Za-z0-9_-]", "_", f"{job.suffix}_{mapping['family']}_trip{mapping['trip_id']}_{mapping['field_id']}") + ".pdf"
@@ -2229,7 +2231,7 @@ def prepare_pdf(raw: Path, mapping: dict, source_file: str, job: Job, directory:
         if len(document) != count:
             raise HoldFile("Compression changed the number of pages.")
         text = " ".join(p.get_text() for p in document)
-        if not mapping["standalone"] and (source_file not in text or norm(job.applicant) not in norm(text)):
+        if source_file not in text or norm(job.applicant) not in norm(text):
             raise HoldFile("Final report identity text is missing.")
         for i, page in enumerate(document, 1):
             page.get_pixmap(matrix=pdf.Matrix(1, 1), alpha=False).save(preview_dir / f"{Path(name).stem}_page_{i}.png")

@@ -111,7 +111,7 @@ The earlier report-only test results were obtained without this required Save st
 ## 7. Prepare the final PDFs
 
 - Use the native Verify-generated content. Do not recreate missing generated photos/stamps by pasting raw images into a substitute form.
-- Keep LOI-category documents standalone where the bank requests a declaration, salary certificate, or payslip. Retain all relevant pages of the correctly classified document and exclude unrelated Office report pages from that standalone output.
+- Keep LOI-category documents standalone where the bank requests a declaration, salary certificate, or payslip. Each standalone output starts with the Barikoi-generated report page for its trip, followed by all relevant pages of the correctly classified document; exclude unrelated attachment pages and any other report sheets. The same applies to authorization/withdrawal letters.
 - Preserve the full original download as source evidence before any extraction/compression.
 - Each upload PDF must be **strictly below 1,000,000 bytes** under the tool's conservative limit.
 - Compress locally only. Do not use third-party compression websites.
