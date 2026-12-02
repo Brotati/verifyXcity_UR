@@ -8,10 +8,14 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pymupdf
-from daily_runner import HoldFile, VerifyPortal, classify_document, decide_ocr_readings, field_family, prepare_pdf
+from daily_runner import (
+    AUTHORIZATION_LABEL_REVIEW, HoldFile, VerifyPortal, classify_document, decide_ocr_readings, field_family, prepare_pdf,
+)
 
 
 COMBINED_FIELD = "Letter of Introduction (LOI) / Salary Certificate (Original)"
+WITHDRAWAL_FIELD = "Bank Statement withdrawal (Authorization Letter)\n(Example Bank PLC)"
+WITHDRAWAL_TEXT = "Withdraw Letter\nI hereby authorize you to collect it from Example Bank.\nAccount 1234567890"
 LOI = "Letter of Introduction\nWe hereby introduce Casey Example, who is employed by Example Company."
 SALARY = "Salary Certificate\nThis is to certify that Casey Example is employed by Example Company."
 PAYSLIP = "Pay Slip\nCasey Example\nBasic Pay\nGross Pay\nNet Pay"
@@ -34,7 +38,9 @@ class DailyRunnerMappingTests(unittest.TestCase):
             trips.append({"id": trip_id, "concern": concern, "attachments": cards})
             server_trips.append({"id": trip_id, "attachments": metadata})
         ocr = Mock()
-        ocr.read.side_effect = lambda *args, **_: classify_document(texts[args[3][-1]], 90)
+        ocr.read.side_effect = lambda *args, **context: decide_ocr_readings(
+            [(texts[args[3][-1]], 90, ["auto"])], **context
+        )[0]
         return SimpleNamespace(
             server={"trips": server_trips},
             trips=trips,
@@ -61,7 +67,7 @@ class DailyRunnerMappingTests(unittest.TestCase):
         self.assertEqual(mapping["family"], "loi")
         self.assertEqual(mapping["attachment_ids"], ["0"])
         self.assertTrue(mapping["standalone"])
-        self.assertEqual(portal.ocr.read.call_count, 2)
+        portal.ocr.read.assert_not_called()
 
     def test_salary_certificate_still_maps_to_the_combined_field(self):
         mapping = self.map_field(self.make_portal(("Salary Certificate (Original)", SALARY)))
@@ -181,6 +187,59 @@ class DailyRunnerMappingTests(unittest.TestCase):
         self.assertEqual(wrong_account["family"], "unknown")
         self.assertEqual(wrong_account["content_family"], "authorization")
 
+    def make_bank_portal(self, *attachments):
+        portal = self.make_trip_portal(("bank-1", "Applicant's Bank Verification", attachments))
+        portal.server["trips"][0]["bank_account"] = {"bank_name": "Example Bank PLC", "account_number": "1234567890"}
+        return portal
+
+    def test_withdraw_letter_card_is_a_review_candidate_without_ocr(self):
+        portal = self.make_bank_portal(("WITHDRAW LETTER", "Unreadable heading"), ("BANK STATEMENT", ""))
+        mapping = self.map_field(portal, WITHDRAWAL_FIELD)
+        self.assertEqual(mapping["attachment_ids"], ["0"])
+        self.assertEqual(mapping["trip_id"], "bank-1")
+        self.assertEqual(mapping["family"], "authorization")
+        self.assertEqual(mapping["mapping_method"], AUTHORIZATION_LABEL_REVIEW)
+        self.assertEqual(mapping["ocr_evidence"], [])
+        self.assertTrue(mapping["standalone"])
+        portal.ocr.read.assert_not_called()
+
+    def test_duplicate_withdrawal_labels_are_disambiguated_with_ocr(self):
+        portal = self.make_bank_portal(("WITHDRAW LETTER", WITHDRAWAL_TEXT), ("WITHDRAW LETTER", PAYSLIP))
+        mapping = self.map_field(portal, WITHDRAWAL_FIELD)
+        self.assertEqual(mapping["attachment_ids"], ["0"])
+        self.assertEqual(mapping["mapping_method"], "local_content_ocr")
+        self.assertEqual(portal.ocr.read.call_count, 2)
+
+    def test_withdrawal_matching_does_not_skip_bank_trip_checks_or_accept_unresolved_ocr(self):
+        for attachments, field, reason in (
+            ([("BANK STATEMENT", "")], WITHDRAWAL_FIELD, "none matched the document type"),
+            ([("WITHDRAW LETTER", ""), ("WITHDRAWAL LETTER", "")], WITHDRAWAL_FIELD, "none matched the document type"),
+            ([("LOI", WITHDRAWAL_TEXT.replace("1234567890", "1234567891"))],
+             WITHDRAWAL_FIELD + " (1234567890)", "required bank or account details did not match"),
+            ([("WITHDRAW LETTER", "")], WITHDRAWAL_FIELD.replace("Example Bank", "Another Bank"),
+             "No unique source trip/bank/account match"),
+            ([("WITHDRAW LETTER", "")], WITHDRAWAL_FIELD + " (1234567891)", "No unique source trip/bank/account match"),
+        ):
+            with self.subTest(field=field, failure=reason):
+                with self.assertRaisesRegex(HoldFile, reason):
+                    self.map_field(self.make_bank_portal(*attachments), field)
+
+    def test_standard_bank_package_selects_exact_labels_on_the_matching_trips_without_ocr(self):
+        portal = self.make_trip_portal(
+            ('office-1', "Applicant's Office Visit", [('APPLICANT OFFICE', ''), ('APPLICANT SIGN', ''), ('APPLICANT OFFICE', '')]),
+            ('house-2', "Applicant's House Visit", [('APPLICANT RESIDENCE', ''), ('APPLICANT SIGN', '')]),
+            ('bank-3', "Applicant's Bank Verification", [('WITHDRAW LETTER', ''), ('BANK STATEMENT', '')]),
+        )
+        portal.server['trips'][2]['bank_account'] = {'bank_name': 'Example Bank PLC', 'account_number': '1234567890'}
+        fields = [{'id': str(i), 'label': label} for i, label in enumerate((
+            'Business Address with Photo', 'Residence Address', 'Office Address/Passport Size Lab Print Photo/Signature', WITHDRAWAL_FIELD,
+        ))]
+        mappings = VerifyPortal.auto_mapping(portal, fields, portal.trips, Path('unused'))
+        self.assertEqual([(m['trip_id'], m['attachment_ids']) for m in mappings], [
+            ('office-1', ['0', '2']), ('house-2', ['3']), ('office-1', ['1']), ('bank-3', ['5']),
+        ])
+        portal.ocr.read.assert_not_called()
+
     def test_conflicting_document_types_remain_held(self):
         result, _ = decide_ocr_readings([(SALARY, 85, ["auto"]), (PAYSLIP, 82, ["sparse"])])
         self.assertEqual(result["family"], "unknown")
@@ -189,6 +248,39 @@ class DailyRunnerMappingTests(unittest.TestCase):
 
 
 class PDFPreparationTests(unittest.TestCase):
+    def test_label_fallback_requires_targeted_visual_review_for_upload(self):
+        mapping = {"field_id": "withdrawal", "bank_label": WITHDRAWAL_FIELD, "family": "authorization",
+                   "trip_id": "123", "standalone": True, "attachment_labels": ["WITHDRAW LETTER"],
+                   "mapping_method": AUTHORIZATION_LABEL_REVIEW}
+        job = SimpleNamespace(suffix="0002", applicant="Casey Example")
+        for require_review, approved in ((False, False), (True, False), (True, True)):
+            with self.subTest(require_review=require_review, approved=approved), tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                for name in ("downloads", "final", "previews"):
+                    (folder / name).mkdir()
+                raw = folder / "downloads" / "native.pdf"
+                with pymupdf.open() as doc:
+                    doc.new_page().insert_text((50, 50), "Verification Report")
+                    doc.new_page().insert_text((50, 50), "Trip 123\nAttachment: WITHDRAW LETTER")
+                    doc.save(raw)
+                approval = Mock(return_value=approved)
+                with patch.multiple("daily_runner", pdf=pymupdf, confirm=approval), redirect_stdout(io.StringIO()):
+                    if require_review and not approved:
+                        with self.assertRaisesRegex(HoldFile, "No upload authorized"):
+                            prepare_pdf(raw, mapping, "source-100", job, folder)
+                    else:
+                        item = prepare_pdf(raw, mapping, "source-100", job, folder, require_review=require_review)
+                        self.assertEqual(item["pages"], 1)
+                        self.assertIs(item["visual_reviewed"], approved)
+                if require_review:
+                    approval.assert_called_once()
+                    prompt = approval.call_args.args[0]
+                    self.assertIn("withdrawal/authorization letter", prompt)
+                    self.assertIn("bank, and any requested account number", prompt)
+                    self.assertIn(WITHDRAWAL_FIELD, prompt)
+                else:
+                    approval.assert_not_called()
+
     def test_prepare_writes_separate_pdfs_without_approving_upload(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)

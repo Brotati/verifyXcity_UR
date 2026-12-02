@@ -24,7 +24,7 @@ def verify_record(status, start=FIRST.request_date):
 
 def portal_with_results(*records):
     return SimpleNamespace(modal=None, file_no="", server=None, expected_trips=set(),
-                           search=Mock(return_value=records), page=Mock(),
+                           search=Mock(return_value=records), page=Mock(), journal=Mock(),
                            inventory_applicant_trip=Mock(return_value=[]))
 
 
@@ -115,6 +115,132 @@ class VerifyStatusTests(unittest.TestCase):
                 self.assertEqual(records[FIRST.key]["status"], "SKIPPED_VERIFY_NOT_FINISHED")
                 self.assertFalse(records[FIRST.key]["in_progress"])
                 self.assertEqual(records[SECOND.key]["verify_status"], "Finished")
+
+    def test_explicit_run_reports_failure_instead_of_success_when_target_is_skipped(self):
+        bank = Mock(queue_current_page=1, queue_pages=1, queue_total=1, guard_violation=False)
+        bank.find_requested_job.return_value = FIRST
+        bank.open_fields.return_value = [{'label': 'Salary Certificate'}]
+        source = Mock(guard_violation=False)
+        source.open_report.side_effect = runner.VerifyNotFinished('In Progress')
+        args = SimpleNamespace(mode='run', serial=FIRST.serial, limit=None)
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.multiple(runner, ROOT=Path(tmp), Config=Mock(), LocalOCR=Mock(),
+                                BankPortal=Mock(return_value=bank), VerifyPortal=Mock(return_value=source),
+                                confirm=Mock(return_value=True)), redirect_stdout(output):
+                self.assertEqual(runner.run_live(args, lambda: nullcontext(Mock())), 2)
+        bank.upload.assert_not_called()
+        self.assertIn('SKIPPED_VERIFY_NOT_FINISHED', output.getvalue())
+        self.assertIn('TARGET_NOT_COMPLETED', output.getvalue())
+
+
+class VerifyGuardTests(unittest.TestCase):
+    def make_portal(self):
+        portal = runner.VerifyPortal.__new__(runner.VerifyPortal)
+        portal.cfg = runner.Config("https://verify.example.invalid", "https://bank.example.invalid", "", "", "", "")
+        portal.journal = Mock()
+        portal.authorizing = False
+        portal.save_expectation = None
+        portal.guard_violation = False
+        portal.broadcast_auth_blocked = False
+        return portal
+
+    def route(self, method, path, *, payload=None):
+        return Mock(request=SimpleNamespace(method=method, url="https://api.verify.example.invalid" + path,
+                                            post_data_json=payload))
+
+    def test_channel_auth_is_still_blocked_without_stopping_or_consuming_save(self):
+        portal = self.make_portal()
+        for save_expected in (None, {"used": False}):
+            portal.save_expectation = save_expected
+            route = self.route("POST", "/api/broadcasting/auth")
+            portal.guard(route)
+            route.abort.assert_called_once_with("blockedbyclient")
+            route.fallback.assert_not_called()
+            self.assertFalse(portal.guard_violation)
+            if save_expected:
+                self.assertFalse(save_expected["used"])
+        portal.journal.log.assert_called_once_with(
+            "VERIFY_BACKGROUND", "Blocked Verify channel auth; continuing without live updates."
+        )
+
+    def test_channel_auth_exception_is_limited_to_the_exact_post_path(self):
+        for method, path in (("POST", "/api/broadcasting/auth/other"), ("PATCH", "/api/broadcasting/auth")):
+            with self.subTest(method=method, path=path):
+                portal = self.make_portal()
+                route = self.route(method, path)
+                portal.guard(route)
+                route.abort.assert_called_once_with("blockedbyclient")
+                route.fallback.assert_not_called()
+                self.assertTrue(portal.guard_violation)
+
+    def test_unexpected_post_is_blocked_and_only_safe_details_are_logged(self):
+        portal = self.make_portal()
+        route = self.route("POST", "/api/v1/report/123456?token=private", payload={"secret": "hidden"})
+        portal.guard(route)
+        route.abort.assert_called_once_with("blockedbyclient")
+        route.fallback.assert_not_called()
+        self.assertTrue(portal.guard_violation)
+        portal.journal.log.assert_called_once_with(
+            "VERIFY_GUARD", "Blocked POST /api/v1/report/<redacted> (outside selection Save)."
+        )
+
+    def test_save_rejects_unrelated_ids_wrong_outcome_or_changed_report_fields(self):
+        path = '/api/v2/applications/2/outcome'
+        payload = {'trip_id': 1, 'application_id': 2, 'attachment_ids': ['3'], 'answers': {}, 'is_verified': 1}
+        protected = {'answers': {}, 'remarks': '', 'internal_remarks': '', 'external_remarks': '',
+                     'is_verified': 1, 'bank_accounts': None}
+        for route_path, changes in ((path, {'attachment_ids': ['3', '4']}), (path, {'remarks': 'changed'}),
+                                    (path.replace('/2/', '/4/'), {})):
+            with self.subTest(path=route_path, changes=changes):
+                portal = self.make_portal()
+                portal.save_expectation = {'trip': '1', 'application': '2', 'ids': {'3'}, 'protected': protected, 'used': False}
+                route = self.route('POST', route_path, payload=payload | changes)
+                portal.guard(route)
+                route.fallback.assert_not_called()
+                route.abort.assert_called_once_with('blockedbyclient')
+                self.assertTrue(portal.guard_violation)
+                self.assertFalse(portal.save_expectation['used'])
+
+    def test_save_block_reason_identifies_check_without_exposing_values(self):
+        expected = {'answers': {}, 'remarks': '', 'internal_remarks': '', 'external_remarks': '',
+                    'is_verified': 1, 'bank_accounts': None}
+        payload = {'trip_id': 1, 'application_id': 2, 'attachment_ids': ['3'], 'answers': {}, 'is_verified': 1}
+        for change, reason in (({'remarks': 'private note'}, 'protected field did not match: remarks'),
+                               ({'private extra key': 'private value'}, 'unexpected outcome fields'),
+                               ({'attachment_ids': ['private ID']}, 'request attachment selection did not match the checked cards: '
+                                'checked 1, request entries 1, missing 1, extra 1 (0 already saved on other trips), duplicates 0')):
+            with self.subTest(reason=reason):
+                portal = self.make_portal()
+                portal.save_expectation = {'trip': '1', 'application': '2', 'ids': {'3'}, 'protected': expected, 'used': False}
+                route = self.route('POST', '/api/v2/applications/2/outcome', payload=payload | change)
+                portal.guard(route)
+                route.abort.assert_called_once_with('blockedbyclient')
+                route.fallback.assert_not_called()
+                portal.journal.log.assert_called_with('VERIFY_SAVE_BLOCK_REASON', reason)
+                self.assertNotIn('private', str(portal.journal.log.call_args_list))
+
+    def test_unexpected_post_disables_an_otherwise_valid_selection_save(self):
+        payload = {"trip_id": 1, "application_id": 2, "attachment_ids": ["3"], "answers": {}, "is_verified": 1}
+        protected = {"answers": {}, "remarks": "", "internal_remarks": "", "external_remarks": "",
+                     "is_verified": 1, "bank_accounts": None}
+        for already_blocked in (False, True):
+            with self.subTest(already_blocked=already_blocked):
+                portal = self.make_portal()
+                if already_blocked:
+                    portal.guard(self.route("POST", "/unexpected"))
+                portal.save_expectation = {"trip": "1", "application": "2", "ids": {"3"},
+                                           "protected": protected, "used": False}
+                route = self.route("POST", "/api/v2/applications/2/outcome", payload=payload)
+                portal.guard(route)
+                if already_blocked:
+                    route.abort.assert_called_once_with("blockedbyclient")
+                    route.fallback.assert_not_called()
+                    self.assertFalse(portal.save_expectation["used"])
+                else:
+                    route.abort.assert_not_called()
+                    route.fallback.assert_called_once_with()
+                    self.assertTrue(portal.save_expectation["used"])
 
 
 class BankQueueTests(unittest.TestCase):

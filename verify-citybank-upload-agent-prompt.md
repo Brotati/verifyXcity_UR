@@ -63,10 +63,10 @@ In Verify, **LOI is the fixed attachment-category label** used for candidates th
 
 ## 5. OCR / image-reading requirements
 
-**Current junior-runner mode:** OCR is disabled by operator choice. The junior
-must read the visible images/PDFs and explicitly assign ambiguous documents.
-The content/identity checks below still apply; no automated OCR classification
-is claimed. If human review cannot resolve a mapping, hold that file.
+The [daily runner](docs/DAILY_RUNNER.md#automatic-attachment-mapping) uses local
+Tesseract when labels do not resolve a mapping, such as a generic `LOI` card.
+Unresolved mappings are held, and the operator must review the exact final PDFs
+before approving a live upload.
 
 Before choosing document attachments for content-dependent fields:
 
@@ -90,12 +90,12 @@ Multiple LOI candidates are **not** a reason to pick arbitrarily or always stop 
 For each requested document/report group in an authorized processing run:
 
 1. Open **Update Topsheet for Trips** from the confirmed report row.
-2. Select/open the desired trip and select its left-side trip checkbox. Clear unrelated trip selections for this download.
-3. Choose only the attachments needed for the current bank field, using the content-based mapping above where necessary.
-4. Confirm file, concern, trip, attachment selection, and the selected-trip count before saving.
-5. Click **Save in Verify**. The developers confirmed that attachment selection must be saved; otherwise a download can contain only the report/topsheet, or reflect an earlier saved selection.
-6. Wait for visible save success and verify that the intended selection persisted. Do not blindly retry an uncertain Save.
-7. Click **Download Selected (1)** for a single selected trip, or the appropriate confirmed count if a future explicitly supported workflow intentionally needs more than one trip.
+2. Open the desired trip without ticking its left-side trip checkbox yet.
+3. Select only the attachments needed for the current bank field. Use the clear card label when it identifies the document; use OCR for ambiguous cards such as `LOI`.
+4. Confirm the file, concern, trip, and attachment selection. Leave the left-hand trip download checkbox unticked.
+5. Click **Save in Verify** to save the attachment selection. Without this Save, the PDF may contain only the topsheet or an earlier selection.
+6. Wait for the page to reload and verify that the intended attachment selection persisted. Do not blindly retry an uncertain Save.
+7. **After Save, tick only the desired trip on the left.** Check that the button says **Download Selected (1)**, then click it and wait for the full PDF.
 8. Inspect the generated PDF for correct identity, required report/attachment pages, applicant photo/signature/stamps where applicable, orientation, and completeness.
 
 ### Save boundaries
@@ -145,8 +145,9 @@ Include:
 
 Keep evidence private and never mix documents between files, people, periods, banks, or accounts.
 
-## 10. Implementation status / next work
+## 10. Supported implementation
 
-These are the latest **global requirements**. The operator has temporarily skipped OCR and chosen junior-guided document reading/mapping instead. Root `daily_runner.py` implements that supervised path and controlled Verify selection Save, with a mandatory offline-validation gate and no bank final Save. The new runner has not been executed/validated in the assistant session because tool execution was blocked; run its offline tests and supervise one-file live validation before trusting it. Older `agent/` preparation CLIs still contain earlier no-Verify-Save guards/fixed mappings and are not the new daily workflow.
-
-Do not simply remove every Save guard. Keep read-only inspection and City Bank protections intact; enable only the deliberate Verify selection-save operation for an authorized execution target.
+Use [the daily runbook](docs/DAILY_RUNNER.md) for setup, offline tests, and
+supervised validation of one authorized live request before batch use. The
+[legacy tools](docs/HYBRID_TESTING.md) use the earlier no-Verify-Save workflow
+and fixed mappings; they do not implement these operating rules.

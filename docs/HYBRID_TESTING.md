@@ -1,26 +1,43 @@
-# Hybrid verification and offline bank-side testing
+# Legacy tooling and hybrid tests
 
-## Developer clarification — 12 November 2026
+For current setup, offline tests, and live operation, use the
+[daily runbook](DAILY_RUNNER.md). This page documents older diagnostics and test
+fixtures, not an alternative transfer procedure.
 
-The operator relayed the developers' confirmed sequence: open/select the trip,
-choose attachments, **Save in Verify**, then Download Selected. The historical
-tests below deliberately omitted Save under the instructions in force then.
-Report-only results therefore do not establish a backend defect; they show that
-unsaved selections were not used by that download path.
+## Why the workflow changed
+
+On 12 November 2026, Verify developers confirmed the sequence: open the trip,
+choose attachments, **Save in Verify**, confirm persistence, then tick only that
+trip and click **Download Selected (1)**. The historical tests below deliberately
+omitted Save under the instructions in force then. Their report-only downloads
+show that unsaved selections were not used by that path, not a backend defect.
 
 The [global operating rules](../verify-citybank-upload-agent-prompt.md) now require
 controlled Verify Save during authorized processing and OCR/content-based
 routing of fixed LOI-category documents and Bank Verification authorization
-letters. The new [standalone daily runner](../daily_runner.py) implements controlled
-selection Save and junior-guided mapping without OCR, but its new offline suite
-and live behavior could not be executed in the assistant session. Read the
-[junior runbook](DAILY_RUNNER.md); old source-only helpers still use the earlier
-no-Save flow. **City Bank Save remains forbidden.** No historical evidence is
-being reclassified as a successful test
-of the new workflow, and no live actions were performed for this documentation
-update.
+letters. The [standalone daily runner](../daily_runner.py) implements controlled
+selection Save and uses local OCR when labels do not resolve a mapping. Its
+current offline search-to-upload test and live rollout steps are in the
+[junior runbook](DAILY_RUNNER.md). The historical source-only helpers below still
+use the earlier no-Save flow and do not validate the current runner.
+**City Bank Save remains forbidden.**
 
-## Scope and result
+## Retained legacy utilities
+
+| Files | Purpose |
+|---|---|
+| [`test_identity.py`](../agent/test_identity.py), [`inspect_documents.py`](../agent/inspect_documents.py) | Live identity and UR-label inspection, an approved-queue preflight, and source trip/attachment inventory. `test_identity.py` is a live tool, not a unit test. |
+| [`prepare_transfer_test.py`](../agent/prepare_transfer_test.py), [`upload_no_save.py`](../agent/upload_no_save.py) | Historical fixed-mapping preparer and manifest-based uploader. Retained for diagnostics and fixture coverage, not daily operation. |
+| [`city_navigation.py`](../agent/city_navigation.py), [`city_status.py`](../agent/city_status.py), [`common.py`](../agent/common.py), [`pdf_package.py`](../agent/pdf_package.py) | Supporting legacy helpers for bank lookup, MIS status, configuration, and PDF packaging. |
+| [`hybrid_verify_test.py`](../agent/hybrid_verify_test.py), [`probe_native_download.py`](../agent/probe_native_download.py) | Authorized Verify-only inspections and native-download diagnostics using the historical no-Save path. |
+| [`test_mock_bank.py`](../agent/test_mock_bank.py), [`test_pdf_compression.py`](../agent/test_pdf_compression.py) | Offline checks for the legacy uploader and PDF helper. |
+
+## Historical results
+
+On 10 November 2026, one supervised case uploaded four PDFs without City Bank
+Save; the bank-returned bytes matched the local hashes. The operator later found
+that the old signature PDF was missing the applicant photo. Matching hashes
+established transfer integrity, not document completeness.
 
 On 11 November 2026, an operator-authorized case was inspected on live Verify.
 Both exact file-number and applicant-name searches returned one matching City
@@ -141,12 +158,10 @@ include **unsaved** attachment selections. Backend handling of stored selections
 has not been inspected; do not claim a particular backend implementation is
 proven by frontend code alone.
 
-**The original recommendation against Verify Save is superseded by the developers' clarification above.** The required next implementation is controlled
-Verify selection Save followed by native download, without editing unrelated
-report values. A new transient-selection backend API is not established as
-necessary by these tests. Read-only inspection must still avoid Save, and
-City Bank Save/final submission remains forbidden. Verify source-code/server
-changes were not performed by the historical test.
+The current daily runner uses controlled Verify selection Save followed by
+native download. These historical tests neither validated that workflow nor
+established a need for a new backend API. Verify source code and servers were
+not changed by the tests.
 
 ## Evidence and interpretation
 

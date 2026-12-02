@@ -51,6 +51,18 @@ ROOT = Path(__file__).resolve().parent
 LIMIT = 1_000_000
 TERMINAL_STATES = {"UPLOADED_NO_BANK_SAVE", "UPLOADED_UNVERIFIED_NO_BANK_SAVE", "SKIPPED_RECEIVED_FULL"}
 OFFICE_INCOME_FIELDS = {"salary", "payslip", "loi", "loi_or_salary"}
+DOCUMENT_CARD_FAMILIES = {
+    'withdraw letter': 'authorization', 'withdrawal letter': 'authorization',
+    'authorization letter': 'authorization', 'authorisation letter': 'authorization',
+    'salary certificate': 'salary', 'salary certificate original': 'salary',
+    'letter of introduction': 'loi', 'letter of introduction loi': 'loi',
+    'pay slip': 'payslip', 'payslip': 'payslip',
+    'self declaration': 'declaration', 'self income declaration': 'declaration',
+}
+AUTHORIZATION_LABEL_REVIEW = "verify_label_requires_review"
+LEGACY_VERIFY_FORM_STOP = 'Verify form values changed after Save; stop for review.'
+VERIFY_SAVE_BLOCKED_BEFORE_SEND = 'Verify Save request was blocked before it was sent; inspect VERIFY_GUARD.'
+REVIEWED_TRIP_RECOVERY = 'OPERATOR_REVIEWED_FORM_AND_APPROVED_CORRECTED_TRIP_SAVE'
 pdf: Any = None
 expect: Any = None
 
@@ -278,6 +290,123 @@ class Journal:
 
     def blocked_resume(self, job: Job) -> bool:
         return job.key in self.blocked_prior or self.blocks_resume(self.get(job))
+
+    def blocked_checkpoint(self, job: Job) -> tuple[Path, dict]:
+        matches = []
+        for path in self.directory.parent.glob('????-??-??/checkpoint.json'):
+            record = self.read_checkpoint(path)['jobs'].get(job.key)
+            if record and self.blocks_resume(record):
+                matches.append((path, record))
+        if len(matches) != 1:
+            raise HoldFile('Reconciliation requires exactly one blocked checkpoint for this request.')
+        return matches[0]
+
+    def legacy_save_for_reconciliation(self, job: Job) -> tuple[Path, dict]:
+        path, record = self.blocked_checkpoint(job)
+        identity = record.get('job') or {}
+        saves = record.get('source_saves')
+        attempt = saves[0] if isinstance(saves, list) and len(saves) == 1 and isinstance(saves[0], dict) else {}
+        ids = attempt.get('attachment_ids')
+        if (identity.get('serial') != job.serial or identity.get('rrn') != job.rrn
+                or identity.get('request_date') != job.request_date or norm(identity.get('applicant')) != norm(job.applicant)
+                or record.get('status') != 'FAILED'
+                or record.get('reason') != 'TimeoutError: inspect browser/evidence; no automatic retry'
+                or record.get('source_save_uncertain') is not True or record.get('in_progress') is not False
+                or record.get('uploads') != [] or record.get('bank_save_clicked') is not False or record.get('items') != []
+                or record.get('verify_status') != 'Finished' or not record.get('source_file') or record.get('source_save_reconciliation')
+                or attempt.get('status') != 'SAVE_ATTEMPT_STARTED' or not attempt.get('trip_id')
+                or not isinstance(ids, list) or not ids or not all(isinstance(value, str) and value for value in ids)
+                or len(ids) != len(set(ids))):
+            raise HoldFile('This checkpoint is not an eligible legacy first Verify Save timeout. It remains blocked.')
+        return path, record
+
+    def record_legacy_save_reconciliation(self, job: Job, prior: tuple[Path, dict]) -> None:
+        if self.legacy_save_for_reconciliation(job) != prior:
+            raise HoldFile('The checkpoint changed during reconciliation; it remains blocked.')
+        path, original = prior
+        state = self.read_checkpoint(path)
+        if state['jobs'].get(job.key) != original:
+            raise HoldFile('The checkpoint changed during reconciliation; it remains blocked.')
+        record = state['jobs'][job.key]
+        record['source_save_reconciliation'] = {
+            'kind': 'OPERATOR_CONFIRMED_LEGACY_SAVE_LOCATOR_TIMEOUT',
+            'confirmed_at': datetime.now().isoformat(timespec='seconds'),
+            'original_attempt': record['source_saves'][0],
+            'original_run_directory': record.get('directory'),
+            'evidence': 'Old selector absent, replacement actionable, no saved attachment IDs for the trip.',
+        }
+        record['source_save_uncertain'] = False
+        record['updated'] = datetime.now().isoformat(timespec='seconds')
+        atomic_json(path, state)
+        if path == self.path:
+            self.state = state
+        self.blocked_prior.discard(job.key)
+        self.log('SOURCE_SAVE_RECONCILED', f'{job.serial}: prior attempt retained; operator authorized a fresh run.')
+
+    def saved_selection_for_resume(self, job: Job, *, form_stop: bool = False) -> tuple[Path, dict]:
+        path, record = self.blocked_checkpoint(job)
+        identity = record.get('job') or {}
+        saves = record.get('source_saves')
+        attempt = saves[-1] if isinstance(saves, list) and saves and isinstance(saves[-1], dict) else {}
+        ids = attempt.get('attachment_ids')
+        status, reason = record.get('status'), record.get('reason')
+        if form_stop:
+            history = record.get('source_save_resume_history') or []
+            prior_review = any(isinstance(entry, dict) and entry.get('kind') == REVIEWED_TRIP_RECOVERY
+                               and entry.get('original_reason') == LEGACY_VERIFY_FORM_STOP for entry in history)
+            eligible_status = ((status == 'STOPPED_SAFETY' and reason == LEGACY_VERIFY_FORM_STOP)
+                               or (status == 'SOURCE_SAVE_NEEDS_REVIEW' and reason == VERIFY_SAVE_BLOCKED_BEFORE_SEND
+                                   and prior_review))
+        else:
+            eligible_status = status in {'FAILED', 'SOURCE_SAVE_NEEDS_REVIEW'}
+        if (identity.get('serial') != job.serial or identity.get('rrn') != job.rrn
+                or identity.get('request_date') != job.request_date or norm(identity.get('applicant')) != norm(job.applicant)
+                or not eligible_status
+                or record.get('source_save_uncertain') is not True or record.get('in_progress') is not False
+                or record.get('uploads') != [] or record.get('bank_save_clicked') is not False or record.get('items') != []
+                or record.get('verify_status') != 'Finished' or not record.get('source_file')
+                or attempt.get('status') != 'SAVE_ATTEMPT_STARTED' or not attempt.get('trip_id')
+                or not isinstance(ids, list) or not ids or not all(isinstance(value, str) and value for value in ids)
+                or len(ids) != len(set(ids))):
+            raise HoldFile('This checkpoint is not eligible for the requested Verify recovery.')
+        if form_stop and any(not isinstance(save, dict) or save.get('status') != 'SAVE_ATTEMPT_STARTED'
+                             or save.get('trip_id') != attempt['trip_id']
+                             or not isinstance(save.get('attachment_ids'), list)
+                             or not all(isinstance(value, str) for value in save['attachment_ids'])
+                             or sorted(save['attachment_ids']) != sorted(ids) for save in saves):
+            raise HoldFile('The stopped run attempted different Verify selections; manual reconciliation is required.')
+        return path, record
+
+    def record_saved_selection_resume(self, job: Job, prior: tuple[Path, dict], *, exact: bool,
+                                      form_stop: bool = False) -> None:
+        if self.saved_selection_for_resume(job, form_stop=form_stop) != prior or (form_stop and not exact):
+            raise HoldFile('The checkpoint changed while verifying the saved selection; it remains blocked.')
+        path, original = prior
+        state = self.read_checkpoint(path)
+        if state['jobs'].get(job.key) != original:
+            raise HoldFile('The checkpoint changed while verifying the saved selection; it remains blocked.')
+        record = state['jobs'][job.key]
+        kind = 'EXACT_SELECTION_OBSERVED_IN_VERIFY' if exact else 'REQUESTED_ATTACHMENTS_PRESENT_WITH_EXTRAS'
+        if form_stop:
+            kind = REVIEWED_TRIP_RECOVERY
+        record.setdefault('source_save_resume_history', []).append({
+            'kind': kind,
+            'verified_at': datetime.now().isoformat(timespec='seconds'),
+            'original_attempt': record['source_saves'][-1], 'original_run_directory': record.get('directory'),
+            'original_reason': record.get('reason'),
+        })
+        if not form_stop:
+            record['source_save_uncertain'] = False
+        atomic_json(path, state)
+        if path == self.path:
+            self.state = state
+        if form_stop:
+            self.log('SOURCE_SAVE_RECOVERY_APPROVED', f'{job.serial}: operator reviewed Verify; original attempt remains in the checkpoint.')
+            return
+        self.blocked_prior.discard(job.key)
+        detail = ('exact saved selection verified; no repeated Save' if exact else
+                  'all requested attachments are saved, but extras must be excluded before download')
+        self.log('SOURCE_SAVE_RESUMED', f'{job.serial}: {detail}.')
 
     def update(self, job: Job, **changes: Any) -> dict:
         record = self.state["jobs"].setdefault(job.key, {"job": asdict(job), "uploads": [], "bank_save_clicked": False})
@@ -805,19 +934,52 @@ def protected_bank(account: Any) -> Any:
     return {key: account.get(key) for key in keys}
 
 
-def protected_save_matches(payload: dict, expected: dict) -> bool:
-    allowed = {"answers", "trip_id", "remarks", "external_remarks", "internal_remarks", "application_id", "bank_accounts", "is_verified", "attachment_ids", "_token"}
+def protected_save_difference(payload: dict, expected: dict) -> str | None:
+    allowed = {'answers', 'trip_id', 'remarks', 'external_remarks', 'internal_remarks', 'application_id',
+               'bank_accounts', 'is_verified', 'attachment_ids', '_token'}
     if set(payload) - allowed:
-        return False
-    account = payload.get("bank_accounts")
-    if isinstance(account, dict) and set(account) - set(expected.get("bank_accounts") or {}):
-        return False
-    return (payload.get("answers") == expected["answers"]
-            and source_text(payload.get("remarks")) == expected["remarks"]
-            and source_text(payload.get("external_remarks")) == expected["external_remarks"]
-            and source_text(payload.get("internal_remarks")) == expected["internal_remarks"]
-            and payload.get("is_verified") == expected["is_verified"]
-            and protected_bank(payload.get("bank_accounts")) == expected["bank_accounts"])
+        return 'unexpected outcome fields'
+    account = payload.get('bank_accounts')
+    if isinstance(account, dict) and set(account) - set(expected.get('bank_accounts') or {}):
+        return 'unexpected bank-account fields'
+    for key in ('answers', 'remarks', 'external_remarks', 'internal_remarks', 'is_verified', 'bank_accounts'):
+        value = payload.get(key)
+        if key.endswith('remarks'):
+            value = source_text(value)
+        elif key == 'bank_accounts':
+            value = protected_bank(value)
+        if value != expected[key]:
+            return f'protected field did not match: {key}'
+    return None
+
+
+def selection_save_difference(payload: Any, expected: dict) -> str | None:
+    if isinstance(payload, dict) and set(payload) == {'payload'}:
+        payload = payload['payload']
+    if not isinstance(payload, dict):
+        return 'Save request data could not be read safely'
+    if expected['used']:
+        return 'repeated Save request'
+    if str(payload.get('trip_id')) != expected['trip']:
+        return 'request trip did not match the intended trip'
+    if str(payload.get('application_id')) != expected['application']:
+        return 'request report did not match the intended report'
+    ids = payload.get('attachment_ids')
+    desired = expected['ids']
+    if not isinstance(ids, list):
+        return f'request did not contain an attachment list; expected {len(desired)} checked cards'
+    submitted = set(map(str, ids))
+    prior_other = expected.get('other_selected_ids', set())
+    # Verify can preserve the entire previously saved selection for other
+    # applicant trips. Permit that unchanged set, but no partial set or new IDs.
+    if len(ids) != len(submitted) or submitted not in (desired, desired | prior_other):
+        extra = submitted - desired
+        retained = extra & prior_other
+        return ('request attachment selection did not match the checked cards: '
+                f'checked {len(desired)}, request entries {len(ids)}, missing {len(desired - submitted)}, '
+                f'extra {len(extra)} ({len(retained)} of {len(prior_other)} already saved on other trips), '
+                f'duplicates {len(ids) - len(submitted)}')
+    return protected_save_difference(payload, expected['protected'])
 
 
 def verification_value(value: Any) -> int:
@@ -838,11 +1000,63 @@ def semantic_trip(trip: dict) -> dict:
             "concern": trip.get("concern"), "type": trip.get("type")}
 
 
-def form_snapshot(modal: Any) -> list:
-    return modal.evaluate("""el=>[...el.querySelectorAll('input:not([type=checkbox]),textarea,select,[role=switch]')].map((e,i)=>({
-      index:i,name:e.name||'',type:e.type||e.getAttribute('role')||e.tagName,
-      value:e.getAttribute('role')==='switch'?e.getAttribute('aria-checked'):(e.type==='radio'?e.checked:e.value)
-    }))""")
+FormSnapshot = dict[tuple[str, str, str, str], list[str | bool | list[str] | None]]
+
+
+def form_snapshot(modal: Any) -> FormSnapshot | None:
+    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+    try:
+        fields = modal.evaluate("""el=>{
+          const loading = '[aria-busy="true"],.ant-spin-spinning';
+          if (el.matches(loading) || [...el.querySelectorAll(loading)].some(e =>
+              e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden')) return [];
+          return [...el.querySelectorAll('input:not([type=checkbox]),textarea,select,[role=switch]')].map(e=>{
+            const type = e.getAttribute('role') === 'switch' ? 'switch' : e.type;
+            const name = e.getAttribute('name');
+            const label = (e.getAttribute('aria-label') || [...(e.labels || [])]
+              .map(l => l.textContent).join(' ')).trim().replace(/\\s+/g, ' ');
+            const id = /^(:r[\\da-z]+:|_r_[\\da-z]+_)$/i.test(e.id) ? '' : e.id;
+            const key = [type, name ? 'name' : label ? 'label' : id ? 'id' : 'anonymous',
+              name || label || id, type === 'radio' ? e.value : ''];
+            const value = type === 'switch' ? (e.getAttribute('aria-checked') ?? e.checked ?? null)
+              : type === 'radio' ? e.checked
+              : e.multiple && e.tagName === 'SELECT' ? [...e.selectedOptions].map(o => o.value).sort()
+              : e.value;
+            return [key, value];
+          });
+        }""", timeout=1000)
+    except PlaywrightTimeoutError:
+        return None
+    if not fields:
+        return None
+    snapshot: FormSnapshot = {}
+    for key, value in fields:
+        # When controls cannot be distinguished, preserve their relative order rather
+        # than treating a swap between them as harmless.
+        snapshot.setdefault(tuple(key), []).append(value)
+    return snapshot
+
+
+def form_snapshot_difference(before: FormSnapshot, after: FormSnapshot | None) -> str:
+    if after is None:
+        return 'The trip form was not ready.'
+    # Identities (including labels) and values can contain report data. Log only
+    # the control type, its group number, and the kind of difference.
+    for index, (key, values) in enumerate(before.items(), 1):
+        current = after.get(key)
+        position = f'Protected control group #{index} ({key[0]})'
+        if current is None:
+            return f'{position} was missing.'
+        if len(current) != len(values):
+            return f'{position} had a different number of controls.'
+        for occurrence, (old, new) in enumerate(zip(values, current), 1):
+            if old != new:
+                return f'{position}, control #{occurrence}, had a different value.'
+    for index, key in enumerate(after, 1):
+        if key not in before:
+            return f'Unexpected protected control group #{index} ({key[0]}).'
+    return 'The trip form did not stay stable long enough to verify.'
 
 
 def ocr_normalize(value: str) -> str:
@@ -887,7 +1101,7 @@ def classify_document(text: str, quality: float) -> dict:
     add("declaration", r"\b(?:self|income|self income) declaration\b|\bdeclaration of my income\b|\bdeclaration of (?:my )?(?:personal|other|self)(?: [a-z]+){0,3} income\b|আয়ের ঘোষণা|আয় ঘোষণা|আয় ঘোষণা|স্বঘোষণা", 8, True)
     add("declaration", r"\bi (?:hereby )?declare\b|\bmy (?:monthly |personal |other )?income\b|আমি ঘোষণা|আমার আয়|আমার আয়", 4)
     add("declaration", r"\bmonthly income\b|\bpersonal income\b|\bother income\b|মাসিক আয়|মাসিক আয়", 2)
-    add("authorization", r"\bauthori[sz]ation letter\b|\bletter of authority\b|\bwithdrawal letter\b|\bstatement withdrawal\b|ক্ষমতাপত্র|অনুমতিপত্র", 8, True)
+    add("authorization", r"\bauthori[sz]ation letter\b|\bletter of authority\b|\bwithdraw(?:al)? letter\b|\bstatement withdrawal\b|ক্ষমতাপত্র|অনুমতিপত্র", 8, True)
     add("authorization", r"\bauthori[sz]e\b.{0,100}\b(?:collect|obtain|withdraw|statement)\b|\bpermission\b.{0,80}\b(?:collect|obtain|statement)\b|সংগ্রহ(?: করার|ের)? অনুমতি", 5)
     add("authorization", r"\bbank statement\b|\baccount statement\b|ব্যাংক বিবরণী|ব্যাংক স্টেটমেন্ট", 2)
     add("statement", r"\bbank statement\b|\baccount statement\b|\bstatement of account\b|\btransaction statement\b|হিসাব বিবরণী|ব্যাংক স্টেটমেন্ট", 8, True)
@@ -1121,6 +1335,7 @@ class VerifyPortal:
         self.authorizing = True
         self.save_expectation: dict | None = None
         self.guard_violation = False
+        self.broadcast_auth_blocked = False
         self.session_expired = False
         self.page.on("response", self.observe_response)
         self.context.route("**/*", self.guard)
@@ -1128,6 +1343,11 @@ class VerifyPortal:
     def api_host(self, host: str | None) -> bool:
         origin = urlparse(self.cfg.verify).hostname
         return host in {origin, "api." + str(origin)}
+
+    def is_selection_save_request(self, request: Any, application_id: str) -> bool:
+        parsed = urlparse(request.url)
+        return (request.method == 'POST' and parsed.scheme == 'https' and self.api_host(parsed.hostname)
+                and parsed.path == f'/api/v2/applications/{application_id}/outcome' and not parsed.query)
 
     def guard(self, route: Any) -> None:
         request = route.request
@@ -1141,27 +1361,39 @@ class VerifyPortal:
         if self.authorizing and self.api_host(parsed.hostname):
             route.fallback()
             return
-        if self.save_expectation and self.api_host(parsed.hostname) and request.method in {"POST", "PUT", "PATCH"}:
+        # Verify subscribes to live updates through this channel-auth endpoint.
+        # The runner doesn't subscribe: drop the exact request, never forward it.
+        if (request.method == 'POST' and parsed.scheme == 'https' and self.api_host(parsed.hostname)
+                and parsed.path == '/api/broadcasting/auth'):
+            route.abort('blockedbyclient')
+            if not self.broadcast_auth_blocked:
+                self.broadcast_auth_blocked = True
+                self.journal.log('VERIFY_BACKGROUND', 'Blocked Verify channel auth; continuing without live updates.')
+            return
+        expected = self.save_expectation
+        mismatch = None
+        if expected and not self.guard_violation and self.is_selection_save_request(request, expected['application']):
             try:
-                payload = request.post_data_json
-                if isinstance(payload, dict) and isinstance(payload.get("payload"), dict):
-                    payload = payload["payload"]
-                expected = self.save_expectation
-                valid = (str(payload.get("trip_id")) == expected["trip"]
-                         and str(payload.get("application_id")) == expected["application"]
-                         and set(map(str, payload.get("attachment_ids", []))) == expected["ids"]
-                         and protected_save_matches(payload, expected["protected"])
-                         and not expected["used"])
-                if valid:
-                    expected["used"] = True
-                    route.fallback()
-                    return
+                mismatch = selection_save_difference(request.post_data_json, expected)
             except Exception:
-                pass
-        # Block analytics/background POSTs; only a confirmed selection Save may write after login.
-        if self.api_host(parsed.hostname):
+                mismatch = 'Save request data could not be read safely'
+            if mismatch is None:
+                expected['used'] = True
+                route.fallback()
+                return
+        # Block unapproved writes. Log only the first unexpected Verify request,
+        # without the query, headers, body, or ID-like path segments.
+        first_violation = self.api_host(parsed.hostname) and not self.guard_violation
+        if first_violation:
             self.guard_violation = True
         route.abort("blockedbyclient")
+        if first_violation:
+            path = '/'.join(part if not part or re.fullmatch(r'[A-Za-z_-]{1,28}|v[0-9]{1,2}', part) else '<redacted>'
+                            for part in parsed.path.split('/'))
+            phase = 'during selection Save' if self.save_expectation else 'outside selection Save'
+            self.journal.log('VERIFY_GUARD', f'Blocked {request.method} {path or "/"} ({phase}).')
+            if mismatch:
+                self.journal.log('VERIFY_SAVE_BLOCK_REASON', mismatch)
 
     def observe_response(self, response: Any) -> None:
         if not self.authorizing and self.api_host(urlparse(response.url).hostname) and response.status in {401, 403}:
@@ -1219,6 +1451,7 @@ class VerifyPortal:
         if self.modal and self.modal.count() and self.modal.is_visible():
             self.modal.locator(".ant-modal-close").click()
         self.file_no, self.server = "", None
+        self.journal.log('VERIFY_REPORT', 'Searching for the matching Verify report.')
         records = self.search(job.suffix)
         records = [r for r in records if r["file"].split("-")[-1] == job.suffix and norm(r["applicant"]) == norm(job.applicant) and "city bank" in norm(r["organization"])]
         if not records:
@@ -1245,6 +1478,7 @@ class VerifyPortal:
             raise HoldFile("Source report has no trip IDs.")
         self.file_no = chosen["file"]
         self.expected_trips = set(chosen["trips"])
+        self.journal.log('VERIFY_REPORT', 'Matched a Finished Verify report; opening its trip dialog.')
         row = self.page.locator("table tr").filter(has=self.page.get_by_text(self.file_no, exact=True)).filter(
             has=self.page.get_by_text(chosen["trips"][0], exact=True))
         expect(row).to_have_count(1)
@@ -1257,6 +1491,7 @@ class VerifyPortal:
         ids = [text.strip().removeprefix('Trip ') for text in trip_labels]
         if not ids or len(ids) != len(set(ids)) or set(ids) != self.expected_trips:
             raise HoldFile("Source sidebar trip IDs differ from the chosen report; the complete trip list could not be verified.")
+        self.journal.log('VERIFY_REPORT', f'Confirmed the report dialog and its {len(ids)} sidebar trip(s).')
         trips = []
         for trip_id in ids:
             label = self.modal.get_by_text(f"Trip {trip_id}", exact=True)
@@ -1284,10 +1519,57 @@ class VerifyPortal:
             self.page.wait_for_timeout(350)
         raise HoldFile(f'Could not verify all attachment cards for applicant trip {trip_id}; PDF preparation held.')
 
-    def open_trip(self, trip_id: str) -> None:
-        self.modal.get_by_text(f"Trip {trip_id}", exact=True).click()
-        expect(self.modal).to_contain_text(re.compile(rf"\bTrip\s*#\s*{re.escape(trip_id)}(?!\d)"))
-        self.page.wait_for_timeout(350)
+    def open_trip(self, trip_id: str, *, detail_timeout: float = 15) -> None:
+        from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
+
+        try:
+            self.modal.get_by_text(f"Trip {trip_id}", exact=True).click(timeout=15000)
+        except PlaywrightError:
+            raise HoldFile(f'Could not open Verify sidebar trip {trip_id}.') from None
+        # The detail marker can be embedded in a longer label or repeated. Use
+        # rendered text (unlike textContent, it keeps visible line breaks and
+        # excludes hidden panels). Require one distinct ID, not one DOM node.
+        deadline = time.monotonic() + detail_timeout
+        ready = False
+        while True:
+            try:
+                visible = self.modal.inner_text(timeout=750)
+            except PlaywrightTimeoutError:
+                visible = ''
+            ids = set(re.findall(r'\bTrip\s*#\s*([0-9]+)', visible, re.I))
+            matches = ids == {trip_id}
+            if matches and ready:
+                return
+            ready = matches
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            self.page.wait_for_timeout(min(350, remaining * 1000))
+        detail = 'conflicting trip IDs were visible' if ids - {trip_id} else 'its detail ID did not settle on screen'
+        raise HoldFile(f'Could not confirm Verify trip {trip_id}: {detail}.')
+
+    def stable_form_snapshot(self, baseline: FormSnapshot | None = None, *, timeout: float = 10) -> FormSnapshot:
+        """Require three consecutive ready samples; after reload, wait for the baseline."""
+        deadline = time.monotonic() + timeout
+        previous = None
+        consecutive = 0
+        while True:
+            snapshot = form_snapshot(self.modal)
+            if snapshot is not None and (baseline is None or snapshot == baseline):
+                consecutive = consecutive + 1 if snapshot == previous else 1
+                if consecutive == 3:
+                    return snapshot
+            else:
+                consecutive = 0
+            previous = snapshot
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            self.page.wait_for_timeout(min(250, remaining * 1000))
+        if baseline is None:
+            raise HoldFile('Verify trip form did not stabilize before Save; no Save was sent.')
+        detail = form_snapshot_difference(baseline, snapshot)
+        raise StopDay(f'Verify form could not be verified after Save; stop for review. {detail}')
 
     def cards(self) -> list[tuple[dict, Any]]:
         # Image and PDF cards both contain a checkbox and a final text label.
@@ -1311,7 +1593,33 @@ class VerifyPortal:
         return result
 
     def sidebar_box(self, trip_id: str) -> Any:
-        return self.modal.get_by_text(f"Trip {trip_id}", exact=True).locator("xpath=ancestor::*[.//input[@type='checkbox']][1]").locator("input[type=checkbox]").first
+        label = self.modal.get_by_text(f"Trip {trip_id}", exact=True)
+        row = label.locator("xpath=ancestor::*[.//input[@type='checkbox']][1]")
+        return row.locator('input[type=checkbox]')
+
+    def set_download_trip(self, trip_id: str | None, trips: list[dict]) -> None:
+        from playwright.sync_api import Error as PlaywrightError
+
+        ids = [trip['id'] for trip in trips]
+        if not ids or len(set(ids)) != len(ids) or (trip_id is not None and trip_id not in ids):
+            raise HoldFile('The Verify sidebar trips could not be uniquely identified.')
+        boxes = {id_: self.sidebar_box(id_) for id_ in ids}
+        if any(box.count() != 1 for box in boxes.values()):
+            raise HoldFile('A left-hand Verify trip checkbox is missing or ambiguous; no checkbox was changed.')
+        try:
+            for id_, box in boxes.items():
+                if id_ != trip_id:
+                    box.set_checked(False, timeout=10000)
+            if trip_id is not None:
+                boxes[trip_id].set_checked(True, timeout=10000)
+            if any(box.is_checked(timeout=2000) != (id_ == trip_id) for id_, box in boxes.items()):
+                if trip_id is None:
+                    raise HoldFile('Verify did not clear the left-hand trip checkboxes; no Save was sent.')
+                raise HoldFile('Verify did not keep only the intended left-hand trip checkbox checked.')
+        except PlaywrightError:
+            raise HoldFile('Could not confirm the left-hand Verify trip checkbox state.') from None
+        if trip_id is not None:
+            self.journal.log('VERIFY_EXPORT_TRIP', f'Only the left-hand checkbox for trip {trip_id} is checked.')
 
     def auto_mapping(self, fields: list[dict], trips: list[dict], directory: Path) -> list[dict]:
         """Map checked applicant trips without operator document-selection prompts."""
@@ -1335,12 +1643,13 @@ class VerifyPortal:
             family = field_family(field['label'])
             if family == 'unknown':
                 raise HoldFile('Unknown bank field; no automatic mapping rule: ' + field['label'])
-            if family in {'declaration', 'signature'}:
+            if family == 'declaration' or (family == 'signature' and 'office' not in norm(field['label']).split()):
                 candidates = applicant_trips
             else:
                 kinds = ({'house', 'residence', 'residential'} if family == 'residence' else
                          {'bank', 'banking'} if family in {'statement', 'authorization'} else {'office', 'business'})
                 candidates = [t for t in applicant_trips if kinds.intersection(norm(t['concern']).split())]
+            bank_hints: list[str] = []
             account_hints: set[str] = set()
             if family in {'statement', 'authorization'}:
                 bank_hints = [bank_core(part) for part in re.findall(r'\(([^()]*)\)', field['label']) if 'bank' in norm(part)]
@@ -1361,6 +1670,16 @@ class VerifyPortal:
             label = {'residence': 'APPLICANT RESIDENCE', 'business': 'APPLICANT OFFICE',
                      'office': 'APPLICANT OFFICE', 'signature': 'APPLICANT SIGN', 'statement': 'BANK STATEMENT'}.get(family)
             evidence = []
+            method = 'exact_trip_attachment_rule'
+            mapped_family = family
+            accepted_families = {'loi', 'salary'} if family == 'loi_or_salary' else {family}
+            candidate_cards = [(t, a) for t in candidates for a in t['attachments']]
+            exact_cards = []
+            if not label:
+                for candidate_trip, card in candidate_cards:
+                    card_family = DOCUMENT_CARD_FAMILIES.get(norm(card['label']))
+                    if card_family in accepted_families and card['id'] in metadata[candidate_trip['id']]:
+                        exact_cards.append((candidate_trip, card, card_family))
             if label:
                 labeled = [(t, [a for a in t['attachments'] if a['label'].upper() == label]) for t in candidates]
                 labeled = [(t, attachments) for t, attachments in labeled if attachments]
@@ -1368,19 +1687,23 @@ class VerifyPortal:
                     raise HoldFile('Missing/ambiguous source attachment labels for ' + field['label'])
                 trip, chosen = labeled[0]
                 match_count = len(chosen)
+            elif len(exact_cards) == 1:
+                trip, attachment, mapped_family = exact_cards[0]
+                chosen = [attachment]
+                match_count = 1
+                if mapped_family == 'authorization':
+                    method = AUTHORIZATION_LABEL_REVIEW
             else:
-                if self.ocr is None:
-                    raise StopDay('Local OCR must be available for content-based automatic mapping.')
-                # Read the actual attachments, including generically labelled cards.
-                # The matched report and trip already establish the applicant.
-                ocr_cards = [(t, a) for t in candidates for a in t['attachments']]
-                if not ocr_cards:
+                if not candidate_cards:
                     raise HoldFile(f"No attachments on the applicant's eligible Verify trips for {field['label']}; OCR did not run.")
-                accepted_families = {'loi', 'salary'} if family == 'loi_or_salary' else {family}
+                if self.ocr is None:
+                    raise StopDay('Local OCR must be available when attachment labels do not uniquely identify a document.')
+                # Generic labels (including bare LOI) and duplicate matching labels need content evidence.
+                method = 'local_content_ocr'
                 matches = []
                 unreadable = 0
                 bank_context_blocked = 0
-                for candidate_trip, attachment in ocr_cards:
+                for candidate_trip, attachment in candidate_cards:
                     trip_id = candidate_trip['id']
                     source = metadata[trip_id].get(attachment['id'], {})
                     url = ocr_asset_url(source)
@@ -1402,14 +1725,14 @@ class VerifyPortal:
                         continue
                     if decision['family'] in accepted_families:
                         matches.append((candidate_trip, attachment, decision))
-                    elif decision.get('content_family') in accepted_families:
+                    elif family == 'authorization' and decision.get('content_family') in accepted_families:
                         bank_context_blocked += 1
                 if unreadable:
-                    self.journal.log('OCR_UNREADABLE', f"{field['label']}: {unreadable} of {len(ocr_cards)} attachment(s) could not be read.")
+                    self.journal.log('OCR_UNREADABLE', f"{field['label']}: {unreadable} of {len(candidate_cards)} attachment(s) could not be read.")
                 if not matches:
                     if bank_context_blocked:
                         raise HoldFile(f"OCR identified {bank_context_blocked} candidate(s) for {field['label']}, but the required bank or account details did not match.")
-                    raise HoldFile(f"OCR checked {len(ocr_cards) - unreadable} of {len(ocr_cards)} attachment(s) across the eligible Verify trips but none matched the document type for {field['label']}.")
+                    raise HoldFile(f"OCR checked {len(candidate_cards) - unreadable} of {len(candidate_cards)} attachment(s) across the eligible Verify trips but none matched the document type for {field['label']}.")
                 match_count = len(matches)
                 if match_count > 1:
                     if family not in OFFICE_INCOME_FIELDS:
@@ -1428,8 +1751,7 @@ class VerifyPortal:
                 trip, attachment, decision = matches[0]
                 chosen = [attachment]
                 evidence = [{'attachment_id': attachment['id'], **decision}]
-            mapped_family = evidence[0]['family'] if evidence else family
-            method = 'local_content_ocr' if evidence else 'exact_trip_attachment_rule'
+                mapped_family = decision['family']
             mapping = {'field_id': field['id'], 'bank_label': field['label'], 'family': mapped_family,
                        'trip_id': trip['id'], 'attachment_ids': [a['id'] for a in chosen],
                        'attachment_labels': [a['label'] for a in chosen],
@@ -1441,7 +1763,117 @@ class VerifyPortal:
             self.journal.log('AUTO_MAP', f"{field['label']} -> trip {trip['id']}, {len(chosen)} attachment(s), {method}: {mapped_family}")
         return mappings
 
-    def saved_download(self, job: Job, mapping: dict, trips: list[dict], directory: Path) -> Path:
+    def ready_selection_save_button(self) -> Any:
+        from playwright.sync_api import Error as PlaywrightError
+
+        # Verify's accessibility name can differ from the visible Save caption.
+        button = self.modal.locator('button:visible').filter(has_text=re.compile(r'^\s*Save\s*$'))
+        try:
+            button.click(trial=True, timeout=10000)
+        except PlaywrightError:
+            raise HoldFile('Verify Save button was not uniquely clickable; no selection Save was sent.') from None
+        return button
+
+    def check_legacy_save_reconciliation(self, record: dict, trips: list[dict]) -> None:
+        if self.guard_violation or self.file_no != record['source_file'] or not self.server:
+            raise HoldFile('The original Verify report could not be safely reverified; no retry authorized.')
+        attempt = record['source_saves'][0]
+        trip_id = attempt['trip_id']
+        trip = next((t for t in trips if t['id'] == trip_id and applicant_trip(t['concern'])), None)
+        matches = [m for m in record.get('mappings', []) if m.get('trip_id') == trip_id
+                   and sorted(m.get('attachment_ids', [])) == sorted(attempt['attachment_ids'])]
+        if not trip or len(matches) != 1 or len(matches[0].get('attachment_labels', [])) != len(attempt['attachment_ids']):
+            raise HoldFile('The original applicant trip or attachment mapping could not be verified; no retry authorized.')
+        self.open_trip(trip_id)
+        cards = {entry['id']: entry['label'] for entry, _ in self.cards()}
+        expected = dict(zip(matches[0]['attachment_ids'], matches[0]['attachment_labels'], strict=True))
+        if cards != {card['id']: card['label'] for card in trip['attachments']} or any(cards.get(k) != v for k, v in expected.items()):
+            raise HoldFile('The original Verify attachment inventory changed; no retry authorized.')
+        persisted = self.server.get('selected_attachment_ids')
+        if not isinstance(persisted, list) or set(map(str, persisted)).intersection(cards):
+            raise HoldFile('Verify saved selection is unreadable or contains attachments from the attempted trip; no retry authorized.')
+        if self.modal.get_by_role('button', name='Save', exact=True).count() != 0:
+            raise HoldFile('The old Save locator failure could not be reproduced; no retry authorized.')
+        self.ready_selection_save_button()  # Playwright trial only; the write guard remains closed.
+        if self.guard_violation:
+            raise HoldFile('An unexpected Verify request was blocked during reconciliation; no retry authorized.')
+
+    def verify_saved_resume(self, record: dict, mapping: dict, trips: list[dict]) -> bool:
+        attempt = record['source_saves'][-1]
+        trip_id = mapping['trip_id']
+        desired = set(mapping['attachment_ids'])
+        if (self.guard_violation or self.file_no != record['source_file'] or not self.server or not self.server_version
+                or trip_id != attempt['trip_id'] or desired != set(attempt['attachment_ids'])):
+            raise HoldFile('The current Verify report or requested attachments do not match the blocked Save.')
+        trip = next((t for t in trips if t['id'] == trip_id and applicant_trip(t['concern'])), None)
+        if not trip:
+            raise HoldFile('The saved selection does not belong to the requested applicant trip.')
+        self.open_trip(trip_id)
+        cards = {entry['id']: entry['label'] for entry, _ in self.cards()}
+        expected = dict(zip(mapping['attachment_ids'], mapping['attachment_labels'], strict=True))
+        persisted = self.server.get('selected_attachment_ids')
+        applicant_ids = {a['id'] for t in trips for a in t['attachments']}
+        selected = set(map(str, persisted)) if isinstance(persisted, list) else set()
+        if (self.guard_violation or any(cards.get(k) != v for k, v in expected.items())
+                or not desired or not desired.issubset(selected) or not selected.issubset(applicant_ids)):
+            raise HoldFile('Verify does not show a complete known saved selection for this trip; no download or new Save attempted.')
+        return selected.intersection(cards) == desired
+
+    def recovery_form_state(self, trip_id: str, *, form: FormSnapshot | None = None) -> tuple:
+        form = self.stable_form_snapshot() if form is None else form
+        server = self.server or {}
+        trip = next((t for t in server.get('trips', []) if str(t.get('id')) == trip_id), None)
+        selection = server.get('selected_attachment_ids')
+        if self.guard_violation or trip is None or server.get('id') is None or not isinstance(selection, list):
+            raise HoldFile('The Verify form or saved selection could not be checked for recovery.')
+        return (self.file_no, str(server['id']), semantic_trip(trip), form, frozenset(map(str, selection)),
+                source_text(server.get('external_remarks')), source_text(server.get('internal_remarks')))
+
+    def probe_save_request(self, button: Any, expected: dict) -> None:
+        """Run the browser's Save handler, but intercept every write before it is sent."""
+        from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+        if self.authorizing or self.guard_violation or self.save_expectation is not None:
+            raise HoldFile('Verify is not in a safe state for a blocked Save probe.')
+        observed = []
+
+        def capture(route: Any) -> None:
+            request = route.request
+            if request.method in {'GET', 'HEAD', 'OPTIONS'}:
+                route.fallback()
+                return
+            if self.is_selection_save_request(request, expected['application']):
+                try:
+                    observed.append(selection_save_difference(request.post_data_json, expected))
+                except Exception:
+                    observed.append('Save request data could not be read safely')
+            route.abort('blockedbyclient')
+
+        # This route takes precedence over the normal guard. The normal guard
+        # remains closed as a second check because no live Save is armed.
+        self.context.route('**/*', capture)
+        try:
+            self.page.evaluate('window.__selectionSaveAllowed=true')
+            try:
+                with self.page.expect_event('requestfailed', predicate=lambda r: self.is_selection_save_request(
+                        r, expected['application']), timeout=15000):
+                    button.click(timeout=10000)
+            except PlaywrightTimeoutError:
+                raise HoldFile('No matching Verify Save request was captured; no write was sent.') from None
+        finally:
+            try:
+                self.page.evaluate('window.__selectionSaveAllowed=false')
+            finally:
+                self.context.unroute('**/*', capture)
+        if not observed:
+            raise HoldFile('No Verify Save data was captured; no write was sent.')
+        detail = observed[0] or 'the attachment IDs and protected fields matched'
+        self.journal.log('VERIFY_SAVE_PROBE', f'Intercepted without sending: {detail}.')
+
+    def saved_download(self, job: Job, mapping: dict, trips: list[dict], directory: Path, *,
+                       reviewed_form: tuple | None = None, probe: bool = False) -> Path | None:
+        from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
         if self.guard_violation:
             raise StopDay("Unexpected source write was blocked; investigate before saving selections.")
         trip_id = mapping["trip_id"]
@@ -1452,7 +1884,9 @@ class VerifyPortal:
         if baseline is None:
             raise HoldFile("Cannot snapshot the selected source trip before Save.")
         baseline_semantic = semantic_trip(baseline)
-        baseline_ui = form_snapshot(self.modal)
+        baseline_ui = self.stable_form_snapshot()
+        if reviewed_form is not None and self.recovery_form_state(trip_id, form=baseline_ui) != reviewed_form:
+            raise HoldFile('Verify changed after operator review; no recovery Save was sent.')
         cards = self.cards()
         current_labels = {a['id']: a['label'] for a, _ in cards}
         all_current_ids = set(current_labels)
@@ -1460,70 +1894,130 @@ class VerifyPortal:
         desired = set(expected_labels)
         if not desired or any(current_labels.get(item) != label for item, label in expected_labels.items()):
             raise HoldFile("Attachments changed after mapping.")
-        persisted_ids = self.server.get("selected_attachment_ids") or []
+        persisted_ids = self.server.get('selected_attachment_ids')
+        if persisted_ids is None:
+            persisted_ids = []
         if not isinstance(persisted_ids, list):
-            raise HoldFile("Saved attachment metadata has an unsupported shape; cannot safely Save.")
+            raise HoldFile('Saved attachment metadata has an unsupported shape; cannot safely Save.')
         unrelated = set(map(str, persisted_ids)) - all_current_ids
-        expected_all = unrelated | desired
-        for trip in trips:
-            self.sidebar_box(trip["id"]).set_checked(trip["id"] == trip_id)
-        for attachment, card in cards:
-            card.locator("input[type=checkbox]").set_checked(attachment["id"] in desired)
-        if form_snapshot(self.modal) != baseline_ui:
-            raise HoldFile("Non-attachment form values changed before Save; refusing to submit.")
-        record = self.journal.get(job)
-        saves = record.setdefault("source_saves", [])
-        saves.append({"trip_id": trip_id, "attachment_ids": sorted(desired), "status": "SAVE_ATTEMPT_STARTED"})
-        self.journal.update(job, source_saves=saves, source_save_uncertain=True)
+        applicant_attachment_ids = {a['id'] for t in trips for a in t.get('attachments', [])}
+        if not unrelated.issubset(applicant_attachment_ids):
+            raise HoldFile('Existing download selections include unknown or non-applicant attachments; cannot safely Save.')
+        application_id = str(self.server['id'])
+        source_file = self.file_no
         protected = {"answers": baseline_semantic["answers"], "remarks": baseline_semantic["remarks"],
                      "is_verified": baseline_semantic["is_verified"],
                      "bank_accounts": baseline_semantic["bank_account"],
                      "external_remarks": source_text(self.server.get("external_remarks")),
                      "internal_remarks": source_text(self.server.get("internal_remarks"))}
-        self.save_expectation = {"trip": trip_id, "application": str(self.server["id"]), "ids": expected_all,
-                                 "protected": protected, "used": False}
+        # Save only the attachment cards. Clear any export tick left by an
+        # earlier PDF; the next trip is ticked only after its Save is verified.
+        for attachment, card in cards:
+            card.locator("input[type=checkbox]").set_checked(attachment["id"] in desired)
+        self.set_download_trip(None, trips)
+        staged_cards = self.cards()
+        if ({a['id']: a['label'] for a, _ in staged_cards} != current_labels
+                or any(card.locator('input[type=checkbox]').is_checked() != (a['id'] in desired)
+                       for a, card in staged_cards)):
+            raise HoldFile('Verify did not keep the intended attachment cards selected; no Save was sent.')
+        staged_ui = form_snapshot(self.modal)
+        if staged_ui != baseline_ui:
+            detail = form_snapshot_difference(baseline_ui, staged_ui)
+            raise HoldFile(f'Non-attachment form values could not be verified before Save; refusing to submit. {detail}')
+        save_button = self.ready_selection_save_button()
+        if self.guard_violation:
+            raise StopDay("Unexpected source write was blocked during preparation; no Save was sent.")
+        expectation = {'trip': trip_id, 'application': application_id, 'ids': desired,
+                       'protected': protected, 'other_selected_ids': unrelated, 'used': False}
+        if probe:
+            self.probe_save_request(save_button, expectation)
+            return None
+        record = self.journal.get(job)
+        saves = record.setdefault("source_saves", [])
+        saves.append({"trip_id": trip_id, "attachment_ids": sorted(desired), "status": "SAVE_ATTEMPT_STARTED"})
+        self.journal.update(job, source_saves=saves, source_save_uncertain=True)
+        self.save_expectation = expectation
         previous_version = self.server_version
         self.journal.log("VERIFY_SAVE", f"{job.serial}: saving confirmed attachment selection for trip {trip_id}")
         try:
             self.page.evaluate("window.__selectionSaveAllowed=true")
-            with self.page.expect_response(lambda r: self.api_host(urlparse(r.url).hostname) and r.request.method in {"POST", "PUT", "PATCH"}, timeout=60000) as event:
-                self.modal.get_by_role("button", name="Save", exact=True).click()
-            response = event.value
-            if not response.ok or not self.save_expectation["used"]:
-                raise HoldFile("Verify Save was not positively acknowledged.")
-            deadline = time.monotonic() + 60
-            while time.monotonic() < deadline:
-                if self.server_version > previous_version and self.server and set(map(str, self.server.get("selected_attachment_ids") or [])) == expected_all:
-                    break
-                self.page.wait_for_timeout(300)
-            else:
-                raise HoldFile("Saved attachment IDs were not confirmed in a fresh server response. Do not retry Save blindly.")
-            after = next((t for t in self.server.get("trips", []) if str(t.get("id")) == trip_id), None)
-            if (after is None or semantic_trip(after) != baseline_semantic
-                    or source_text(self.server.get("external_remarks")) != protected["external_remarks"]
-                    or source_text(self.server.get("internal_remarks")) != protected["internal_remarks"]):
-                raise StopDay("Substantive Verify report data changed after Save; stop and investigate, do not auto-revert.")
-            self.open_trip(trip_id)
-            if form_snapshot(self.modal) != baseline_ui:
-                raise StopDay("Verify form values changed after Save; stop for review.")
-            saves[-1]["status"] = "SELECTION_SAVE_VERIFIED"
-            self.journal.update(job, source_saves=saves, source_save_uncertain=False)
-            self.journal.log("VERIFY_SAVE", f"{job.serial}: selection persisted; protected report values unchanged")
+            try:
+                with self.page.expect_response(lambda r: self.is_selection_save_request(r.request, application_id), timeout=60000) as event:
+                    try:
+                        save_button.click(timeout=10000)
+                    except PlaywrightTimeoutError:
+                        raise HoldFile('Timed out clicking Verify Save after preflight; reconcile the selection before retrying.') from None
+                    if self.guard_violation and not self.save_expectation['used']:
+                        raise HoldFile(VERIFY_SAVE_BLOCKED_BEFORE_SEND)
+            except PlaywrightTimeoutError:
+                if self.guard_violation and not self.save_expectation['used']:
+                    raise HoldFile(VERIFY_SAVE_BLOCKED_BEFORE_SEND) from None
+                raise HoldFile('Verify Save did not return a response; reconcile the selection before retrying.') from None
+            if not event.value.ok or not self.save_expectation['used']:
+                raise HoldFile('Verify Save was not positively acknowledged.')
         finally:
             self.save_expectation = None
-            self.page.evaluate("window.__selectionSaveAllowed=false")
+            self.page.evaluate('window.__selectionSaveAllowed=false')
         if self.guard_violation:
-            raise StopDay("Unexpected source write blocked. Review before any further processing.")
-        for trip in trips:
-            self.sidebar_box(trip["id"]).set_checked(trip["id"] == trip_id)
-        for attachment, card in self.cards():
-            expect(card.locator("input[type=checkbox]")).to_be_checked(checked=attachment["id"] in desired)
-        button = self.modal.get_by_role("button", name=re.compile(r"^Download Selected"))
-        expect(button).to_contain_text("(1)")
+            raise StopDay('Unexpected source write blocked. Review before any further processing.')
+
+        self.page.reload(wait_until='domcontentloaded', timeout=60000)
+        fresh_trips = self.open_report(job)
+        if (self.server_version <= previous_version or not self.server or self.file_no != source_file
+                or str(self.server.get('id')) != application_id or {t['id'] for t in fresh_trips} != {t['id'] for t in trips}):
+            raise HoldFile('The original Verify report could not be verified after reload; no download attempted.')
+        persisted = self.server.get('selected_attachment_ids')
+        # The selection may replace the earlier export set, or leave other trips'
+        # selections in place. No new unrelated IDs or partial unrelated changes are allowed.
+        if not isinstance(persisted, list) or set(map(str, persisted)) not in (desired, unrelated | desired):
+            raise HoldFile('Saved attachment IDs were not confirmed after reload. Do not retry Save blindly.')
+        after = next((t for t in self.server.get('trips', []) if str(t.get('id')) == trip_id), None)
+        if (after is None or semantic_trip(after) != baseline_semantic
+                or source_text(self.server.get('external_remarks')) != protected['external_remarks']
+                or source_text(self.server.get('internal_remarks')) != protected['internal_remarks']):
+            raise StopDay('Substantive Verify report data changed after Save; stop and investigate, do not auto-revert.')
+        self.open_trip(trip_id)
+        self.stable_form_snapshot(baseline_ui)
+        if self.guard_violation:
+            raise StopDay('Unexpected source write blocked during reload. No download attempted.')
+        saves[-1]['status'] = 'SELECTION_SAVE_VERIFIED'
+        self.journal.update(job, source_saves=saves, source_save_uncertain=False)
+        self.journal.log('VERIFY_SAVE', f'{job.serial}: selection persisted; protected report values unchanged')
+        return self.download_persisted_selection(job, mapping, fresh_trips, directory)
+
+    def selected_download_button(self) -> Any:
+        return self.modal.locator('button:visible').filter(has_text=re.compile(r'^\s*Download Selected\s*\(1\)\s*$'))
+
+    def probe_export_checkbox(self, trip_id: str, trips: list[dict]) -> None:
+        self.set_download_trip(trip_id, trips)
+        if self.guard_violation:
+            raise StopDay('An unexpected write was blocked during the checkbox check.')
+        try:
+            expect(self.selected_download_button()).to_have_count(1)
+        except AssertionError:
+            raise HoldFile('The left-hand checkbox was checked, but Download Selected (1) did not appear.') from None
+        self.journal.log('VERIFY_CHECKBOX_PROBE', 'The exact left-hand box was checked and Download Selected (1) appeared. No download requested.')
+
+    def download_persisted_selection(self, job: Job, mapping: dict, trips: list[dict], directory: Path) -> Path:
+        trip_id = mapping['trip_id']
+        expected_labels = dict(zip(mapping['attachment_ids'], mapping['attachment_labels'], strict=True))
+        desired = set(expected_labels)
+        # This is the first point at which the export trip may be ticked.
+        self.set_download_trip(trip_id, trips)
+        download_cards = self.cards()
+        download_labels = {attachment['id']: attachment['label'] for attachment, _ in download_cards}
+        if any(download_labels.get(item) != label for item, label in expected_labels.items()):
+            raise HoldFile('The selected attachment cards could not be verified after ticking the trip; no download attempted.')
+        for attachment, card in download_cards:
+            expect(card.locator('input[type=checkbox]')).to_be_checked(checked=attachment['id'] in desired)
+        if self.guard_violation:
+            raise StopDay('Unexpected source write blocked while selecting the download trip.')
+        button = self.selected_download_button()
+        expect(button).to_have_count(1)
         folder = Path(tempfile.mkdtemp(prefix="source_", dir=directory / "downloads"))
         path = folder / "verify_generated.pdf"
         self.journal.log("DOWNLOAD", f"{job.serial}: requesting native PDF for trip {trip_id}")
-        with self.page.expect_download(timeout=120000) as event:
+        with self.page.expect_download(timeout=300000) as event:
             button.click()
         download = event.value
         if download.failure():
@@ -1681,10 +2175,19 @@ def prepare_pdf(raw: Path, mapping: dict, source_file: str, job: Job, directory:
     item = {**mapping, "path": str(final), "raw": str(raw), "bytes": final.stat().st_size, "pages": count,
             "sha256": digest(final), "compression": method, "visual_reviewed": False}
     print(f"\nFINAL PDF: {final}\nPreviews: {preview_dir}\nSize: {item['bytes']} bytes; pages: {count}")
+    label_review = mapping.get('mapping_method') == AUTHORIZATION_LABEL_REVIEW
+    if label_review:
+        print('Matched the Verify card label; confirm the document type and bank details in the PDF.')
     if not require_review:
         print('Prepared locally; this PDF is not approved for bank upload.')
         return item
-    if not confirm("Open/review every page. Are identity, all attachments, readability, orientation, and required applicant photo/signature/stamp correct?"):
+    if label_review:
+        review = ('Open and review every page. Confirm this is a readable, complete withdrawal/authorization letter '
+                  f'for the correct applicant, bank, and any requested account number in this field: {mapping["bank_label"]}. '
+                  'Are the orientation and any required signatures/stamps also correct?')
+    else:
+        review = 'Open/review every page. Are identity, all attachments, readability, orientation, and required applicant photo/signature/stamp correct?'
+    if not confirm(review):
         raise HoldFile("PDF visual review was declined. No upload authorized.")
     if digest(final) != item["sha256"]:
         raise HoldFile("PDF changed during review; regenerate and reapprove it.")
@@ -1695,6 +2198,10 @@ def prepare_pdf(raw: Path, mapping: dict, source_file: str, job: Job, directory:
 def run_live(args: argparse.Namespace, playwright_factory: Any) -> int:
     cfg = Config.load()
     serial = args.serial
+    reconcile = getattr(args, 'reconcile_source_save', False)
+    resume_saved = getattr(args, 'resume_saved_selection', False)
+    recover_form = getattr(args, 'recover_verify_form_stop', False)
+    recovering = reconcile or resume_saved or recover_form
     scope = f"City Bank My Q, {serial} only" if serial else "City Bank My Q (no Request Date filter)"
     mode = args.mode
     if mode is None:
@@ -1704,15 +2211,23 @@ def run_live(args: argparse.Namespace, playwright_factory: Any) -> int:
         mode = {"": "inspect", "1": "inspect", "2": "prepare", "3": "run"}.get(choice)
         if mode is None:
             raise StopDay("Invalid startup choice; nothing started.")
+    inspect_recovery = recover_form and mode == 'inspect'
+    probe_export = inspect_recovery and getattr(args, 'probe_verify_export', False)
     print(f"DAILY RUNNER {VERSION}\nScope: {scope}; mode={mode}\nCITY BANK SAVE IS NEVER PERMITTED. Mapping uses local OCR; no external AI/OCR service.")
     authorization = (f"Confirm {serial} is operator-authorized and this is a bank-approved network" if serial else
                      "Confirm the My Q requests in scope, including older dates, are operator-authorized and this is a bank-approved network")
     if mode != 'inspect':
         authorization += "; authorize saving only the selected attachment choices in Verify"
-    if not confirm(authorization + '?'):
+    elif probe_export:
+        authorization += '; authorize testing the Verify checkbox and intercepting a Save request without sending it (no download or upload)'
+    elif inspect_recovery:
+        authorization += '; authorize a read-only City Bank and Verify check (no Save or upload)'
+    if not (resume_saved and getattr(args, 'confirm_authorized', False)) and not confirm(authorization + '?'):
         return 0
     journal = Journal(ROOT / "runs" / "daily" / today_dhaka().isoformat())  # Log date only.
-    ocr = LocalOCR(cfg, journal) if mode != 'inspect' else None
+    if inspect_recovery:
+        journal.log('RECOVERY_CHECK_BEGIN', f'{serial}: starting read-only verification.')
+    ocr = LocalOCR(cfg, journal) if mode != 'inspect' or inspect_recovery else None
     with playwright_factory() as p:
         try:
             browser = p.chromium.launch(headless=False)
@@ -1721,6 +2236,7 @@ def run_live(args: argparse.Namespace, playwright_factory: Any) -> int:
         bank = BankPortal(browser, cfg, journal)
         source = None
         jobs = None
+        target_completed = False
         try:
             bank.login()
             processed = 0
@@ -1732,11 +2248,13 @@ def run_live(args: argparse.Namespace, playwright_factory: Any) -> int:
             for index, job in enumerate(jobs, 1):
                 journal.log("FILE", f"[page {bank.queue_current_page}/{bank.queue_pages}; file {index}/{bank.queue_total}] {job.serial} | {job.applicant}")
                 decision = mis_decision(job.mis, job.colors)
+                if recovering and decision != 'ELIGIBLE':
+                    raise HoldFile('City Bank does not currently show this request as eligible. The checkpoint remains blocked.')
                 if decision == "SKIPPED_RECEIVED_FULL":
                     journal.update(job, status=decision, in_progress=False)
                     journal.log("SKIPPED", "MIS Received (Full), green")
                     continue
-                if journal.blocked_resume(job):
+                if not recovering and journal.blocked_resume(job):
                     reason = "Existing upload/source attempt or completed checkpoint: reconcile manually; no automatic retry"
                     if not journal.get(job):
                         journal.update(job, status="SKIPPED_CHECKPOINT", reason=reason, in_progress=False)
@@ -1748,25 +2266,114 @@ def run_live(args: argparse.Namespace, playwright_factory: Any) -> int:
                 if args.limit and processed >= args.limit:
                     journal.log("LIMIT", "Requested file limit reached; remaining files untouched")
                     break
+                fields = trips = mappings = None
+                download_existing = False
+                reviewed_form = None
+                if reconcile:
+                    prior = journal.legacy_save_for_reconciliation(job)
+                    fields = bank.open_fields(job)
+                    source = VerifyPortal(browser, cfg, journal, ocr)
+                    source.login()
+                    trips = source.open_report(job)
+                    source.check_legacy_save_reconciliation(prior[1], trips)
+                    journal.log('RECONCILE_CHECK', 'No attachments are saved on the attempted Verify trip. Old selector absent; corrected selector is actionable.')
+                    if not confirm('Confirm you reviewed this failed Save and authorize a fresh supervised attempt for this file?'):
+                        journal.log('RECONCILE_DECLINED', 'Original checkpoint preserved. No new Save or upload attempted.')
+                        return 0
+                    trips = source.open_report(job)  # Reconfirm fresh server state after waiting for the operator.
+                    source.check_legacy_save_reconciliation(prior[1], trips)
+                    journal.record_legacy_save_reconciliation(job, prior)
                 processed += 1
                 directory = journal.directory / job.key / datetime.now().strftime("%H%M%S_%f")
                 for name in ("downloads", "previews", "final"):
                     (directory / name).mkdir(parents=True, exist_ok=True, mode=0o700)
+                if resume_saved or recover_form:
+                    step = 'checking the previous checkpoint'
+                    try:
+                        prior = journal.saved_selection_for_resume(job, form_stop=recover_form)
+                        step = 'opening the City Bank upload fields'
+                        fields = bank.open_fields(job)
+                        step = 'signing in to Verify'
+                        source = VerifyPortal(browser, cfg, journal, ocr)
+                        source.login()
+                        step = 'opening the Verify report and reading its attachment cards'
+                        trips = source.open_report(job)
+                        step = 'matching attachments to the City Bank fields'
+                        mappings = source.auto_mapping(fields, trips, directory)
+                        if not mappings or len(mappings) != len(fields):
+                            raise HoldFile('The current package is incomplete; the checkpoint was not changed.')
+                        first_mapping = mappings[0]
+                        step = 'checking the saved Verify selection on the intended trip'
+                        exact = source.verify_saved_resume(prior[1], first_mapping, trips)
+                        if recover_form:
+                            if not exact:
+                                raise HoldFile('Recovery requires exactly the previously attempted selection on the Verify trip.')
+                            if bank.guard_violation:
+                                raise StopDay('An unexpected City Bank write was blocked during recovery.')
+                            step = 'checking that the Verify form has finished loading'
+                            reviewed_form = source.recovery_form_state(first_mapping['trip_id'])
+                            if probe_export:
+                                step = 'checking the left-hand checkbox against the already saved selection'
+                                try:
+                                    source.probe_export_checkbox(first_mapping['trip_id'], trips)
+                                except HoldFile as error:
+                                    journal.log('VERIFY_CHECKBOX_PROBE', str(error))
+                                step = 'restoring the Verify report for a blocked Save probe'
+                                trips = source.open_report(job)
+                                if not source.verify_saved_resume(prior[1], first_mapping, trips):
+                                    raise HoldFile('The saved selection changed; no Save request was probed.')
+                                step = 'capturing the Save request without sending it'
+                                source.saved_download(job, first_mapping, trips, directory, reviewed_form=reviewed_form, probe=True)
+                                journal.log('RECOVERY_CHECK_OK', 'Diagnostic finished. No Save was sent, and no PDF was downloaded or uploaded.')
+                                return 0
+                            if inspect_recovery:
+                                journal.log('RECOVERY_CHECK_OK', 'The report, saved selection, and all bank mappings matched. No Save or upload attempted.')
+                                return 0
+                            step = 'waiting for the operator to review the Verify trip'
+                            source.page.bring_to_front()
+                            journal.log('RECOVERY_REVIEW_READY', 'Verify is open for review. The download checkbox is ticked only after Save.')
+                            if not confirm('Review the open Verify trip. Are the report answers, remarks, verification status '
+                                           'and any bank details correct, and do you approve saving the same attachments?'):
+                                raise HoldFile('Verify recovery was not approved; no Save or upload attempted.')
+                            step = 'rechecking Verify after operator review'
+                            trips = source.open_report(job)
+                            if not source.verify_saved_resume(prior[1], first_mapping, trips):
+                                raise HoldFile('The saved selection changed after review; no recovery Save was sent.')
+                        else:
+                            download_existing = exact
+                        step = 'recording approved recovery'
+                        journal.record_saved_selection_resume(job, prior, exact=exact, form_stop=recover_form)
+                    except (HoldFile, StopDay) as error:
+                        journal.log('RESUME_HELD', f'While {step}: {error}')
+                        raise
+                    except (KeyboardInterrupt, QuitDay):
+                        journal.log('RESUME_INTERRUPTED', f'Stopped while {step}. No recovery Save or upload attempted.')
+                        raise
+                    except Exception as error:
+                        reason = f'Recovery stopped while {step} ({type(error).__name__}). No recovery Save or upload attempted.'
+                        journal.log('RESUME_ERROR', reason)
+                        raise HoldFile(reason) from None
                 journal.update(job, status="INSPECTING", directory=str(directory), in_progress=mode != "inspect", reason="",
                                items=[], mappings=[], fields=[], source_file=None, verify_status=None)
                 try:
-                    fields = bank.open_fields(job)
+                    if fields is None:
+                        fields = bank.open_fields(job)
                     journal.update(job, fields=fields)
                     journal.log("UR", " | ".join(field["label"] for field in fields))
                     if mode == "inspect":
                         journal.update(job, status="INSPECTED", in_progress=False)
+                        target_completed = True
                         continue
                     if source is None:
                         source = VerifyPortal(browser, cfg, journal, ocr)
                         source.login()
-                    trips = source.open_report(job)
+                    if trips is None:
+                        trips = source.open_report(job)
                     journal.update(job, source_file=source.file_no, verify_status="Finished")
-                    mappings = source.auto_mapping(fields, trips, directory)
+                    if source.guard_violation:
+                        raise StopDay("Unexpected source write was blocked during report inspection; no Save was sent.")
+                    if mappings is None:
+                        mappings = source.auto_mapping(fields, trips, directory)
                     journal.update(job, mappings=mappings)
                     if len(mappings) != len(fields):
                         raise HoldFile("Required package mapping is incomplete.")
@@ -1774,7 +2381,14 @@ def run_live(args: argparse.Namespace, playwright_factory: Any) -> int:
                     items = []
                     for position, mapping in enumerate(mappings, 1):
                         journal.log("PREPARE", f"{position}/{len(mappings)} {mapping['bank_label']} from trip {mapping['trip_id']}")
-                        raw = source.saved_download(job, mapping, trips, directory)
+                        if download_existing and position == 1:
+                            raw = source.download_persisted_selection(job, mapping, trips, directory)
+                        elif recover_form and position == 1:
+                            raw = source.saved_download(job, mapping, trips, directory, reviewed_form=reviewed_form)
+                        else:
+                            raw = source.saved_download(job, mapping, trips, directory)
+                        if raw is None:
+                            raise StopDay('No Verify PDF was produced; no upload attempted.')
                         item = prepare_pdf(raw, mapping, source.file_no, job, directory, require_review=mode == 'run')
                         items.append(item)
                         journal.update(job, items=items)
@@ -1783,6 +2397,7 @@ def run_live(args: argparse.Namespace, playwright_factory: Any) -> int:
                     if mode == "run":
                         bank.upload(job, items, directory)
                     journal.log("DONE", f"{job.serial}: {journal.get(job)['status']}; City Bank Save not clicked")
+                    target_completed = True
                 except VerifyNotFinished as error:
                     processed -= 1  # An unfinished Verify report does not consume --limit.
                     status = "SKIPPED_VERIFY_NOT_FINISHED"
@@ -1822,7 +2437,19 @@ def run_live(args: argparse.Namespace, playwright_factory: Any) -> int:
                 counts[state] = counts.get(state, 0) + 1
             journal.log("SUMMARY", ", ".join(f"{state}={count}" for state, count in sorted(counts.items())) or "No requests")
             journal.log("SUMMARY", f"Results: {journal.directory / 'summary.csv'} ; checkpoint: {journal.path}")
+            if serial and not target_completed:
+                journal.log('TARGET_NOT_COMPLETED', f'{serial}: requested {mode} did not complete; see the status above.')
+                return 2
             return 0
+        except (KeyboardInterrupt, QuitDay):
+            if inspect_recovery:
+                journal.log('RECOVERY_CHECK_INTERRUPTED', 'Read-only verification was interrupted.')
+            raise
+        except Exception as error:
+            if inspect_recovery:
+                detail = str(error) if isinstance(error, (HoldFile, StopDay)) else type(error).__name__
+                journal.log('RECOVERY_CHECK_FAILED', detail)
+            raise
         finally:
             close_jobs = getattr(jobs, 'close', None)
             if callable(close_jobs):
@@ -1837,9 +2464,28 @@ def main() -> int:
     parser.add_argument("--mode", choices=("inspect", "prepare", "run"))
     parser.add_argument("--serial", type=requested_serial, help="Only process this full or abbreviated My Q file serial")
     parser.add_argument("--limit", type=int, help="Maximum eligible files to process after skips")
+    recovery = parser.add_mutually_exclusive_group()
+    recovery.add_argument('--reconcile-source-save', action='store_true',
+                          help='Recheck an eligible legacy first Verify Save timeout before a supervised single-file attempt')
+    recovery.add_argument('--resume-saved-selection', action='store_true',
+                          help='Download an exact existing Verify selection without repeating the prior Save')
+    recovery.add_argument('--recover-verify-form-stop', action='store_true',
+                          help='Check an old Verify form stop in inspect mode, or review and approve correction in prepare/run mode')
+    parser.add_argument('--probe-verify-export', action='store_true',
+                        help='With inspect mode and --recover-verify-form-stop, test the export checkbox and block the browser Save request')
+    parser.add_argument('--confirm-authorized', action='store_true',
+                        help='With --resume-saved-selection, assert operator authority and approved network without the startup prompt')
     args = parser.parse_args()
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be positive")
+    if args.reconcile_source_save or args.resume_saved_selection or args.recover_verify_form_stop:
+        modes = ('inspect', 'prepare', 'run') if args.recover_verify_form_stop else ('prepare', 'run')
+        if not args.serial or args.serial.count('-') != 3 or args.mode not in modes:
+            parser.error('Recovery requires a full --serial and explicit --mode ' + ' or '.join(modes))
+    if args.probe_verify_export and (args.mode != 'inspect' or not args.recover_verify_form_stop):
+        parser.error('--probe-verify-export requires --mode inspect and --recover-verify-form-stop')
+    if args.confirm_authorized and not args.resume_saved_selection:
+        parser.error('--confirm-authorized is only supported with --resume-saved-selection')
     try:
         factory = dependencies()
         return run_live(args, factory)
