@@ -8,6 +8,7 @@ creds.md
 /runs/
 /artifacts/
 /images/
+/.playwright-mcp/
 approved-files*.json
 
 # Private assistant configuration/history; not needed to run the application

@@ -39,6 +39,7 @@ import subprocess
 import unicodedata
 import tempfile
 import time
+from collections import Counter
 from dataclasses import asdict, dataclass
 from datetime import date, datetime
 from pathlib import Path
@@ -838,16 +839,31 @@ class BankPortal:
             raise StopDay("Unexpected bank write was blocked; reconcile before any upload.")
         if not items:
             raise HoldFile("No approved upload package.")
-        if any(not item.get("visual_reviewed") or digest(Path(item["path"])) != item["sha256"] or Path(item["path"]).stat().st_size >= LIMIT for item in items):
-            raise HoldFile("Final-file review, size or hash gate failed.")
+        payloads = []
+        for item in items:
+            path = Path(item['path'])
+            try:
+                with path.open('rb') as file:
+                    data = file.read(LIMIT)
+            except OSError:
+                raise HoldFile('An approved final PDF could not be read; no upload attempted.') from None
+            if not item.get('visual_reviewed') or len(data) >= LIMIT or hashlib.sha256(data).hexdigest() != item['sha256']:
+                raise HoldFile('Final-file review, size or hash gate failed.')
+            try:
+                check_verify_pdf(data, item, item['source_file'], job.applicant)
+            except HoldFile as error:
+                raise HoldFile(f"Pre-upload PDF check failed for trip {item['trip_id']}: {error}") from None
+            # Send the exact bytes that passed review and the package recheck, even if a path changes later.
+            payloads.append({'name': path.name, 'mimeType': 'application/pdf', 'buffer': data})
+        self.journal.log('PDF_PACKAGE_CHECK', f'{len(items)} reviewed PDFs rechecked for report page and saved attachments.')
         fields = self.open_fields(job)  # Recheck live identity, date, MIS and Report links.
         destinations = {f["id"]: f for f in fields}
         for item in items:
             if item["field_id"] not in destinations or destinations[item["field_id"]]["label"] != item["bank_label"]:
                 raise HoldFile("Bank destination IDs/labels changed; mapping must be reviewed again.")
-        if not confirm(f"Upload {len(items)} reviewed PDFs for {job.serial}? This sends real files; BANK SAVE WILL NOT BE CLICKED."):
+        if not confirm(f"Upload {len(items)} reviewed and revalidated PDFs for {job.serial}? This sends real files; BANK SAVE WILL NOT BE CLICKED."):
             raise HoldFile("Upload declined by the operator.")
-        for item in items:
+        for item, payload in zip(items, payloads, strict=True):
             if self.guard_violation:
                 raise StopDay("Unexpected bank write was blocked; stop before the next upload.")
             entry = {"field_id": item["field_id"], "label": item["bank_label"], "filename": Path(item["path"]).name,
@@ -859,7 +875,7 @@ class BankPortal:
             self.upload_id, self.upload_used = item["field_id"], False
             try:
                 with self.page.expect_response(lambda r: urlparse(r.url).path == "/cpv-agency/report_upload" and r.request.method == "POST", timeout=60000) as event:
-                    self.frame.locator(f"[id={json.dumps(item['field_id'])}]").set_input_files(item["path"])
+                    self.frame.locator(f"[id={json.dumps(item['field_id'])}]").set_input_files(payload)
                 response = event.value
                 self.upload_id = None
                 if response.status != 200:
@@ -1729,7 +1745,18 @@ class VerifyPortal:
                     card_family = DOCUMENT_CARD_FAMILIES.get(norm(card['label']))
                     if card_family in accepted_families and card['id'] in metadata[candidate_trip['id']]:
                         exact_cards.append((candidate_trip, card, card_family))
-            if label:
+            if family == 'office_photo_signature':
+                packages = []
+                for candidate in candidates:
+                    cards = [a for a in candidate['attachments'] if norm(a['label']) in {'applicant office', 'applicant sign'}]
+                    counts = Counter(norm(a['label']) for a in cards)
+                    if counts['applicant office'] and counts['applicant sign'] == 1:
+                        packages.append((candidate, cards))
+                if len(packages) != 1:
+                    raise HoldFile('Expected one applicant office trip with office images and exactly one APPLICANT SIGN card for ' + field['label'])
+                trip, chosen = packages[0]
+                match_count = len(chosen)
+            elif label:
                 labeled = [(t, [a for a in t['attachments'] if a['label'].upper() == label]) for t in candidates]
                 labeled = [(t, attachments) for t, attachments in labeled if attachments]
                 if len(labeled) != 1 or (family == 'signature' and len(labeled[0][1]) != 1):
@@ -1802,7 +1829,8 @@ class VerifyPortal:
                 evidence = [{'attachment_id': attachment['id'], **decision}]
                 mapped_family = decision['family']
             mapping = {'field_id': field['id'], 'bank_label': field['label'], 'family': mapped_family,
-                       'trip_id': trip['id'], 'attachment_ids': [a['id'] for a in chosen],
+                       'trip_id': trip['id'], 'report_kind': trip_report_kind(trip['concern']),
+                       'attachment_ids': [a['id'] for a in chosen],
                        'attachment_labels': [a['label'] for a in chosen],
                        'standalone': mapped_family in {'loi', 'declaration', 'salary', 'payslip', 'authorization'},
                        'mapping_method': method, 'matching_attachment_count': match_count, 'ocr_evidence': evidence}
@@ -2085,16 +2113,102 @@ class VerifyPortal:
         if download.failure():
             raise HoldFile("Verify native download failed; no retry performed.")
         download.save_as(path)
-        with pdf.open(path) as document:
-            if not document.is_pdf or document.needs_pass or len(document) < 2:
-                raise HoldFile("Native PDF lacks attachment pages; refusing topsheet-only output.")
-            text = " ".join(page.get_text() for page in document)
-            if self.file_no not in text or norm(job.applicant) not in norm(text):
-                raise HoldFile("Native PDF applicant/file mismatch or unreadable identity text.")
-            headers = sum(page.get_text().lower().count("attachment") for page in list(document)[1:])
-            if headers < len(desired) or trip_id not in text:
-                raise HoldFile("Native attachment-header/count evidence is incomplete; inspect before proceeding.")
+        check_verify_pdf(path, mapping, self.file_no, job.applicant)
+        self.journal.log('VERIFY_PDF_CHECK', f'Trip {trip_id}: report page and saved attachment headings verified.')
         return path
+
+
+# Cover sections are different for the same applicant and file, depending on the trip.
+VERIFY_REPORT_SECTIONS = {
+    'bank': {'bank statement verification'},
+    'office': {'applicant employment or business details', 'office verification', 'office address verification',
+               'business verification', 'business address verification'},
+    'residence': {'applicant personal details', 'house verification', 'residence verification',
+                  'residence address verification', 'residential address verification'},
+}
+VERIFY_ATTACHMENT = re.compile(r'^[ \t]*Attachment[ \t]*[-:][ \t]*([^\r\n]+)', re.I | re.M)
+VERIFY_APPLICATION_TRIP = re.compile(r'^[ \t]*Application ID[ \t]*:[ \t]*(.+?)[ \t]+-[ \t]+(\S+)[ \t]*$', re.I | re.M)
+VERIFY_TRIP = re.compile(r'^[ \t]*Trip[ \t]+#?[ \t]*(\S+)[ \t]*$', re.I | re.M)
+
+
+def trip_report_kind(concern: str) -> str | None:
+    words = set(norm(concern).split())
+    for kind, terms in (('bank', {'bank', 'banking'}), ('office', {'office', 'business'}),
+                        ('residence', {'house', 'residence', 'residential'})):
+        if words & terms:
+            return kind
+    return None
+
+
+def check_verify_pdf(source: Path | bytes, mapping: dict, source_file: str, applicant: str) -> int:
+    """Require the Verify topsheet and the selected trip's saved cards; return first attachment page index."""
+    office_package = (mapping.get('family') == 'office_photo_signature'
+                      or field_family(mapping.get('bank_label') or '') == 'office_photo_signature')
+    try:
+        document = pdf.open(stream=source, filetype='pdf') if isinstance(source, bytes) else pdf.open(source)
+        with document:
+            if not document.is_pdf or document.needs_pass or not len(document):
+                raise HoldFile('Verify PDF is empty, protected, or not a PDF.')
+            pages = [unicodedata.normalize('NFKC', page.get_text()) for page in document]
+            image_counts = [len(page.get_image_info()) for page in document] if office_package else []
+    except HoldFile:
+        raise
+    except (OSError, RuntimeError, ValueError):
+        raise HoldFile('Verify PDF could not be opened or read.') from None
+
+    title = 'verification report'
+    cover = pages[0]
+    cover_lines = set(map(norm, cover.splitlines()))
+    if title not in cover_lines or VERIFY_ATTACHMENT.search(cover):
+        raise HoldFile('Page 1 must be the Verify Verification Report, not an attachment or an empty page.')
+    file_no = unicodedata.normalize('NFKC', source_file)
+    name = norm(unicodedata.normalize('NFKC', applicant))
+    if not file_no or not name or not re.search(rf'(?<![\w-]){re.escape(file_no)}(?![\w-])', cover, re.I) or f' {name} ' not in f' {norm(cover)} ':
+        raise HoldFile('Page 1 of the Verify PDF does not identify the expected applicant and file.')
+    expected_kind = 'office' if office_package else mapping.get('report_kind')
+    cover_kinds = {kind for kind, headings in VERIFY_REPORT_SECTIONS.items() if headings & cover_lines}
+    if expected_kind and cover_kinds != {expected_kind}:
+        raise HoldFile(f'Page 1 does not show the expected {expected_kind} verification section.')
+
+    trip_id = mapping['trip_id']
+
+    def trip_markers(text: str) -> list[bool]:
+        return ([app_id.casefold() == file_no.casefold() and ref == trip_id
+                 for app_id, ref in VERIFY_APPLICATION_TRIP.findall(text)]
+                + [ref == trip_id for ref in VERIFY_TRIP.findall(text)])
+
+    if not all(trip_markers(cover)):
+        raise HoldFile('Page 1 of the Verify PDF refers to a different file or trip.')
+
+    def card_label(value: str) -> str:
+        # Verify can render a card such as LOI as "Applicant LOI" in the PDF.
+        return norm(value).removeprefix('applicant ')
+
+    expected_labels = Counter(map(card_label, mapping['attachment_labels']))
+    if office_package and (set(expected_labels) != {'office', 'sign'} or expected_labels['sign'] != 1):
+        raise HoldFile('The office package must include the selected APPLICANT OFFICE images and exactly one APPLICANT SIGN card.')
+    found = Counter()
+    first_attachment = None
+    for index, text in enumerate(pages[1:], 1):
+        if any(norm(line) == title for line in text.splitlines()):
+            raise HoldFile('Verify PDF contains another report page after page 1.')
+        headings = VERIFY_ATTACHMENT.findall(text)
+        if not headings:
+            continue  # Multi-page attachments can have unheaded continuation pages.
+        markers = trip_markers(text)
+        if not markers or not all(markers):
+            raise HoldFile('Verify attachment pages do not identify the expected file and trip.')
+        page_labels = Counter(map(card_label, headings))
+        if set(page_labels) - expected_labels.keys():
+            raise HoldFile('Verify PDF includes unrelated attachment types.')
+        if office_package and image_counts[index] < page_labels['office']:
+            raise HoldFile('Verify PDF is missing displayed APPLICANT OFFICE images.')
+        found.update(page_labels)
+        if first_attachment is None:
+            first_attachment = index
+    if first_attachment is None or found != expected_labels:
+        raise HoldFile('Verify PDF does not contain the saved attachment headings and counts.')
+    return first_attachment
 
 
 def field_family(label: str) -> str:
@@ -2113,6 +2227,8 @@ def field_family(label: str) -> str:
         return "loi"
     if "declaration" in label:
         return "declaration"
+    if 'office address' in label and {'passport', 'signature'}.intersection(label.split()):
+        return 'office_photo_signature'
     if any(word in label for word in ("passport", "signature", "applicant photo")):
         return "signature"
     if "residence" in label or "residential" in label:
@@ -2124,40 +2240,54 @@ def field_family(label: str) -> str:
     return "unknown"
 
 
-def compress_pdf(raw: Path, target: Path, dpi: int, quality: int) -> None:
+def pdf_image_placements(document: Any) -> dict:
+    """Measure displayed images once so compression trials need not decode unused resources."""
+    uses = {}
+    digests = {}
+    for page in document:
+        boxes = {}
+        for info in page.get_image_info(hashes=True):
+            boxes.setdefault(info["digest"], []).append(pdf.Rect(info["bbox"]))
+        for xref, mask, *_ in page.get_images(full=True):
+            if xref not in digests:
+                digests[xref] = pdf.Pixmap(document, xref).digest
+            for rect in boxes.get(digests[xref], ()):
+                kind = 'cover' if page.number == 0 else 'scan' if rect.get_area() > page.rect.get_area() * .55 else 'other'
+                _, _, sizes = uses.setdefault(xref, (page.number, mask, {}))
+                width, height = sizes.get(kind, (0., 0.))
+                sizes[kind] = (max(width, rect.width), max(height, rect.height))
+    return uses
+
+
+def compress_pdf(raw: Path, target: Path, dpi: int, quality: int, *,
+                 placements: dict | None = None, statement: bool = False) -> None:
     with pdf.open(raw) as document:
-        uses: dict[int, dict] = {}
-        for page in document:
-            for info in page.get_images(full=True):
-                xref = info[0]
-                rects = page.get_image_rects(xref)
-                if not rects:
-                    continue  # Resource-only references must not suppress later placements.
-                full = max(r.get_area() for r in rects) > page.rect.get_area() * .55
-                resolution = max(dpi, 200) if page.number == 0 else max(dpi, 160) if full else dpi
-                q = max(quality, 85) if page.number == 0 else max(quality, 80) if full else quality
-                use = uses.setdefault(xref, {"page": page.number, "mask": info[1], "width": 0., "height": 0., "quality": q})
-                # A shared image can appear as a thumbnail and a larger scan.
-                # Preserve enough pixels for its largest/highest-quality use.
-                use["width"] = max(use["width"], max(r.width for r in rects) * resolution / 72)
-                use["height"] = max(use["height"], max(r.height for r in rects) * resolution / 72)
-                use["quality"] = max(use["quality"], q)
-        for xref, use in uses.items():
+        if placements is None:
+            placements = pdf_image_placements(document)
+        for xref, (owner, mask, sizes) in placements.items():
+            width = height = 0.
+            jpeg_quality = quality
+            # A shared image may need the cover or larger scan settings as well as a thumbnail size.
+            for kind, (w, h) in sizes.items():
+                floor_dpi, floor_quality = (200, 85) if kind == 'cover' else (160, 80) if kind == 'scan' and not statement else (0, 0)
+                resolution = max(dpi, floor_dpi) / 72
+                width, height = max(width, w * resolution), max(height, h * resolution)
+                jpeg_quality = max(jpeg_quality, floor_quality)
             pixmap = pdf.Pixmap(document, xref)
             if pixmap.colorspace is None:
                 continue
             if pixmap.colorspace.n > 3:
                 pixmap = pdf.Pixmap(pdf.csRGB, pixmap)
-            if use["mask"]:
-                pixmap = pdf.Pixmap(pixmap, pdf.Pixmap(document, use["mask"]))
-            scale = min(1, max(use["width"] / pixmap.width, use["height"] / pixmap.height))
+            if mask:
+                pixmap = pdf.Pixmap(pixmap, pdf.Pixmap(document, mask))
+            scale = min(1, max(width / pixmap.width, height / pixmap.height))
             if scale < 1:
                 pixmap = pdf.Pixmap(pixmap, max(1, round(pixmap.width * scale)), max(1, round(pixmap.height * scale)), None)
-            owner = document[use["page"]]
+            page = document[owner]
             if pixmap.alpha:
-                owner.replace_image(xref, pixmap=pixmap)
+                page.replace_image(xref, pixmap=pixmap)
             else:
-                owner.replace_image(xref, stream=pixmap.tobytes("jpeg", jpg_quality=use["quality"]))
+                page.replace_image(xref, stream=pixmap.tobytes("jpeg", jpg_quality=jpeg_quality))
         document.save(target, garbage=4, clean=True, deflate=True, use_objstms=1)
 
 
@@ -2182,27 +2312,10 @@ def page_ranges(answer: str, total: int) -> list[int]:
 def prepare_pdf(raw: Path, mapping: dict, source_file: str, job: Job, directory: Path, *, require_review: bool = True) -> dict:
     preview_dir = directory / "previews"
     selected = raw
+    first_attachment = check_verify_pdf(raw, mapping, source_file, job.applicant)
     with pdf.open(raw) as source:
         print(f"Generated source: {raw} ({len(source)} pages)")
         if mapping["standalone"]:
-            # Verify's PDF heads a card labelled "LOI" as "Applicant LOI"; other people's prefixes stay unrelated.
-            allowed = {prefix + norm(label) for label in mapping['attachment_labels'] for prefix in ('', 'applicant ')}
-            first_attachment = None
-            for index, page in enumerate(source):
-                if index == 0:
-                    continue
-                text = page.get_text()
-                headings = re.findall(r'Attachment\s*[-:]\s*([^\r\n]+)', text, re.I)
-                detected = {norm(re.split(r'\bAttachment\b', heading, flags=re.I)[0]) for heading in headings}
-                if detected - allowed:
-                    raise HoldFile('Native export includes unrelated attachment types; standalone extraction held.')
-                if detected and mapping['trip_id'] in text:
-                    if first_attachment is None:
-                        first_attachment = index
-                elif first_attachment is not None and 'verification report' in norm(text):
-                    raise HoldFile('Unexpected report sheet after attachment pages; no automatic extraction.')
-            if first_attachment is None:
-                raise HoldFile('Cannot identify generated document pages automatically; no manual page mapping requested.')
             selected = raw.parent / "standalone.pdf"
             with pdf.open() as extracted:
                 # Keep Verify's generated report page for the trip, then only the requested attachment pages.
@@ -2218,27 +2331,33 @@ def prepare_pdf(raw: Path, mapping: dict, source_file: str, job: Job, directory:
         original.ez_save(candidate)
     method = "lossless optimization"
     if candidate.stat().st_size >= LIMIT:
-        for dpi, quality in ((160, 80), (140, 75), (120, 70), (110, 65), (100, 60)):
+        print(f"PDF is {candidate.stat().st_size:,} bytes after lossless optimization; compressing automatically.", flush=True)
+        statement = mapping.get('family') == 'statement' and mapping.get('report_kind') == 'bank'
+        profiles = (((160, 80), (150, 65), (140, 55), (135, 48), (135, 45)) if statement
+                    else ((160, 80), (140, 75), (120, 70), (110, 65), (100, 60)))
+        with pdf.open(selected) as document:
+            placements = pdf_image_placements(document)
+        for dpi, quality in profiles:
             trial = scratch / f"{dpi}_{quality}.pdf"
-            compress_pdf(selected, trial, dpi, quality)
+            compress_pdf(selected, trial, dpi, quality, placements=placements, statement=statement)
             if trial.stat().st_size < LIMIT:
                 candidate = trial
-                method = f"embedded-image compression {dpi} DPI / quality {quality} (document floors retained)"
+                profile = "bank-statement scan compression" if statement else "embedded-image compression"
+                method = f"{profile} {dpi} DPI / quality {quality} (report cover settings retained)"
                 break
     if candidate.stat().st_size >= LIMIT:
         raise HoldFile("PDF cannot meet the size limit at allowed quality; no approved final file created.")
+    check_verify_pdf(candidate, mapping, source_file, job.applicant)
     with pdf.open(candidate) as document:
         if len(document) != count:
             raise HoldFile("Compression changed the number of pages.")
-        text = " ".join(p.get_text() for p in document)
-        if source_file not in text or norm(job.applicant) not in norm(text):
-            raise HoldFile("Final report identity text is missing.")
         for i, page in enumerate(document, 1):
             page.get_pixmap(matrix=pdf.Matrix(1, 1), alpha=False).save(preview_dir / f"{Path(name).stem}_page_{i}.png")
     # Only validated candidates enter final/; original/rejected files stay separate.
     final.write_bytes(candidate.read_bytes())
-    item = {**mapping, "path": str(final), "raw": str(raw), "bytes": final.stat().st_size, "pages": count,
-            "sha256": digest(final), "compression": method, "visual_reviewed": False}
+    item = {**mapping, "source_file": source_file, "path": str(final), "raw": str(raw),
+            "bytes": final.stat().st_size, "pages": count, "sha256": digest(final),
+            "compression": method, "visual_reviewed": False}
     print(f"\nFINAL PDF: {final}\nPreviews: {preview_dir}\nSize: {item['bytes']} bytes; pages: {count}")
     label_review = mapping.get('mapping_method') == AUTHORIZATION_LABEL_REVIEW
     if label_review:
@@ -2247,11 +2366,13 @@ def prepare_pdf(raw: Path, mapping: dict, source_file: str, job: Job, directory:
         print('Prepared locally; this PDF is not approved for bank upload.')
         return item
     if label_review:
-        review = ('Open and review every page. Confirm this is a readable, complete withdrawal/authorization letter '
+        review = ('Open and review every page. Confirm page 1 is the Verify report for this trip, followed by a readable, '
+                  'complete withdrawal/authorization letter '
                   f'for the correct applicant, bank, and any requested account number in this field: {mapping["bank_label"]}. '
                   'Are the orientation and any required signatures/stamps also correct?')
     else:
-        review = 'Open/review every page. Are identity, all attachments, readability, orientation, and required applicant photo/signature/stamp correct?'
+        review = ('Open and review every page. Is page 1 the Verify report for this trip, followed by all saved attachments? '
+                  'Are the identity, readability, orientation, and required applicant photo/signature/stamp correct?')
     if not confirm(review):
         raise HoldFile("PDF visual review was declined. No upload authorized.")
     if digest(final) != item["sha256"]:

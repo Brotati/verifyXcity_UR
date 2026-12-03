@@ -355,7 +355,7 @@ class VerifySaveCheckpointTests(unittest.TestCase):
 
                 def download_pdf(path):
                     with pymupdf.open() as doc:
-                        doc.new_page().insert_text((50, 50), 'source-1 Casey Example')
+                        doc.new_page().insert_text((50, 50), 'Verification Report\nFile No: source-1\nCasey Example')
                         doc.new_page().insert_text((50, 50), 'Trip trip-1\nAttachment: APPLICANT OFFICE')
                         doc.save(path)
 

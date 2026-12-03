@@ -110,6 +110,9 @@ REPORTS = '''
   async function openReport() {
     const state = await (await fetch('/api/applications/7')).json();
     const persisted = state.selected_attachment_ids.includes('801');
+    const cards = state.trips[0].attachments.map(({id, label}) =>
+      `<div class="ant-col"><input type="checkbox" value="${id}" ${state.selected_attachment_ids.includes(id) ? 'checked' : ''}><p>${label}</p></div>`
+    ).join('');
     report.innerHTML = `<div role="dialog" aria-label="Verify report">
       <h2>VERIFY-0000001</h2><button class="ant-modal-close" onclick="report.replaceChildren()">Close</button>
       <div><p>Applicant's Office</p><div><button onclick="showTrip()">Trip 42</button>
@@ -118,8 +121,7 @@ REPORTS = '''
       <button id="download" hidden onclick="downloadReport()">Download Selected (1)</button>
     </div>`;
     window.showTrip = () => {
-      report.querySelector('article').innerHTML = '<h3>Office details — Trip # 42</h3><p>Current Trip # 42</p>' + fields +
-        `<div class="ant-col"><input type="checkbox" value="801" ${persisted ? 'checked' : ''}><p>APPLICANT OFFICE</p></div>`;
+      report.querySelector('article').innerHTML = '<h3>Office details — Trip # 42</h3><p>Current Trip # 42</p>' + fields + cards;
       if (persisted) { const field = report.querySelector('textarea'); field.parentElement.prepend(field); }
     };
   }
@@ -144,8 +146,8 @@ REPORTS = '''
 
 
 class DailyRunnerFlowTests(unittest.TestCase):
-    def test_exact_search_to_verified_upload_with_no_bank_save(self):
-        self.run_flow(recover_form=False)
+    def test_exact_search_to_verified_office_package_upload_with_no_bank_save(self):
+        self.run_flow(recover_form=False, office_package=True)
 
     def test_supervised_recovery_from_legacy_form_stop_to_verified_upload(self):
         self.run_flow(recover_form=True)
@@ -153,15 +155,34 @@ class DailyRunnerFlowTests(unittest.TestCase):
     def test_diagnostic_checks_the_left_checkbox_and_blocks_an_otherwise_valid_save(self):
         self.run_flow(recover_form=True, probe_export=True)
 
-    def run_flow(self, *, recover_form, probe_export=False):
+    def test_missing_verify_report_page_blocks_city_bank_upload(self):
+        self.run_flow(recover_form=False, missing_cover=True)
+
+    def run_flow(self, *, recover_form, probe_export=False, missing_cover=False, office_package=False):
         playwright_factory = runner.dependencies()
         selected = [ATTACHMENT] if recover_form else []
+        expected_cards = {ATTACHMENT: 'APPLICANT OFFICE'}
+        field_page = UR
+        if office_package:
+            expected_cards.update({'802': 'APPLICANT OFFICE', '803': 'APPLICANT SIGN'})
+            field_page = UR.replace(LABEL, 'Office Address/Passport Size Lab Print Photo/Signature')
+        available_cards = dict(expected_cards)
+        if office_package:
+            available_cards['804'] = 'LOI'
         traffic = []
         unexpected = []
         uploads = []
         with runner.pdf.open() as doc:
-            doc.new_page().insert_text((50, 50), f'{FILE} {APPLICANT}')
-            doc.new_page().insert_text((50, 50), 'Trip 42\nAttachment: APPLICANT OFFICE')
+            if not missing_cover:
+                doc.new_page().insert_text((50, 50), f'Verification Report\nFile No: {FILE}\n'
+                                           f'APPLICANT EMPLOYMENT OR BUSINESS DETAILS\n{APPLICANT}')
+            for label in expected_cards.values():
+                page = doc.new_page()
+                page.insert_text((50, 50), f'Application ID :{FILE} - 42\nAttachment - {label}')
+                if office_package and label == 'APPLICANT OFFICE':
+                    pixels = runner.pdf.Pixmap(runner.pdf.csRGB, runner.pdf.IRect(0, 0, 22, 22), False)
+                    pixels.clear_with(100)
+                    page.insert_image(runner.pdf.Rect(50, 100, 250, 300), pixmap=pixels)
             source_pdf = doc.tobytes()
 
         def fixture(route):
@@ -170,7 +191,7 @@ class DailyRunnerFlowTests(unittest.TestCase):
             method, host, path = request.method, parsed.hostname, parsed.path
             traffic.append((method, host, path))
             if host == urlparse(BANK).hostname:
-                pages = {'/': LOGIN.replace('{next}', '/cpv-agency'), '/cpv-agency': QUEUE, '/cpv-agency/ur': UR}
+                pages = {'/': LOGIN.replace('{next}', '/cpv-agency'), '/cpv-agency': QUEUE, '/cpv-agency/ur': field_page}
                 if method == 'GET' and path in pages:
                     return route.fulfill(content_type='text/html', body=pages[path])
                 if method == 'POST' and path == '/cpv-agency/myq':
@@ -190,15 +211,16 @@ class DailyRunnerFlowTests(unittest.TestCase):
                 if method == 'GET' and path == '/api/reports':
                     return route.fulfill(json={'match': parse_qs(parsed.query).get('search') == ['0000001']})
                 if method == 'GET' and path == '/api/applications/7':
+                    cards = [{'id': id_, 'label': label} for id_, label in available_cards.items()]
                     return route.fulfill(json={'id': 7, 'file_no': FILE, 'selected_attachment_ids': selected,
-                                               'trips': [{'id': 42, 'is_verified': 1, 'attachments': [{'id': ATTACHMENT}]}]})
+                                               'trips': [{'id': 42, 'is_verified': 1, 'attachments': cards}]})
                 if method == 'POST' and path == '/api/v2/applications/7/outcome':
                     if request.headers.get('x-fixture-ticked-trips') != '':
                         return route.fulfill(status=409, json={'error': 'Save the attachments before ticking a trip'})
                     selected[:] = request.post_data_json['attachment_ids']
                     return route.fulfill(json={'status': 1})
                 if method == 'GET' and path == '/export.pdf':
-                    if selected != [ATTACHMENT] or request.headers.get('x-fixture-ticked-trips') != '42':
+                    if selected != list(expected_cards) or request.headers.get('x-fixture-ticked-trips') != '42':
                         return route.fulfill(status=409, json={'error': 'Download requires the saved attachments and exact trip tick'})
                     return route.fulfill(content_type='application/pdf', body=source_pdf)
             unexpected.append((method, host, path))
@@ -258,6 +280,16 @@ class DailyRunnerFlowTests(unittest.TestCase):
             self.assertTrue(checkpoint.is_file(), output.getvalue())
             record, = json.loads(checkpoint.read_text())['jobs'].values()
             evidence = f'{output.getvalue()}\n{record.get("reason")}\n{traffic}'
+            if missing_cover:
+                self.assertEqual(code, 2, evidence)
+                self.assertEqual(record['status'], 'NEEDS_REVIEW', evidence)
+                self.assertIn('Page 1 must be the Verify Verification Report', record['reason'])
+                self.assertEqual(record['items'], [])
+                self.assertIn(('GET', urlparse(VERIFY).hostname, '/export.pdf'), traffic)
+                self.assertNotIn(('POST', urlparse(BANK).hostname, '/cpv-agency/report_upload'), traffic)
+                self.assertEqual(uploads, [])
+                self.assertEqual(unexpected, [])
+                return
             self.assertEqual(code, 0, evidence)
             if probe_export:
                 self.assertIn('VERIFY_CHECKBOX_PROBE: The exact left-hand box was checked and Download Selected (1) appeared', output.getvalue())
@@ -278,7 +310,8 @@ class DailyRunnerFlowTests(unittest.TestCase):
             self.assertEqual(record['uploads'][0]['status'], 'HASH_VERIFIED_NO_BANK_SAVE')
             self.assertFalse(record['bank_save_clicked'])
             self.assertEqual(uploads, [(FIELD, Path(record['items'][0]['path']).read_bytes())])
-        self.assertEqual(selected, [ATTACHMENT])
+            self.assertEqual(record['items'][0]['attachment_labels'], list(expected_cards.values()))
+        self.assertEqual(selected, list(expected_cards))
         self.assertEqual([path for method, _, path in traffic if method != 'GET'], [
             '/cpv-agency/myq', '/api/v2/applications/7/outcome', '/cpv-agency/report_upload',
         ])

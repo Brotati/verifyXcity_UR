@@ -1,5 +1,6 @@
 """Offline regression tests for bank-field and Verify attachment mapping."""
 import io
+import random
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -9,11 +10,13 @@ from unittest.mock import Mock, patch
 
 import pymupdf
 from daily_runner import (
-    AUTHORIZATION_LABEL_REVIEW, HoldFile, VerifyPortal, classify_document, decide_ocr_readings, field_family, prepare_pdf,
+    AUTHORIZATION_LABEL_REVIEW, BankPortal, HoldFile, VerifyPortal, check_verify_pdf, classify_document,
+    decide_ocr_readings, digest, field_family, prepare_pdf,
 )
 
 
 COMBINED_FIELD = "Letter of Introduction (LOI) / Salary Certificate (Original)"
+OFFICE_PACKAGE_FIELD = "Office Address/Passport Size Lab Print Photo/Signature"
 WITHDRAWAL_FIELD = "Bank Statement withdrawal (Authorization Letter)\n(Example Bank PLC)"
 WITHDRAWAL_TEXT = "Withdraw Letter\nI hereby authorize you to collect it from Example Bank.\nAccount 1234567890"
 LOI = "Letter of Introduction\nWe hereby introduce Casey Example, who is employed by Example Company."
@@ -66,6 +69,7 @@ class DailyRunnerMappingTests(unittest.TestCase):
         mapping = self.map_field(portal)
         self.assertEqual(mapping["family"], "loi")
         self.assertEqual(mapping["attachment_ids"], ["0"])
+        self.assertEqual(mapping["report_kind"], "office")
         self.assertTrue(mapping["standalone"])
         portal.ocr.read.assert_not_called()
 
@@ -232,13 +236,28 @@ class DailyRunnerMappingTests(unittest.TestCase):
         )
         portal.server['trips'][2]['bank_account'] = {'bank_name': 'Example Bank PLC', 'account_number': '1234567890'}
         fields = [{'id': str(i), 'label': label} for i, label in enumerate((
-            'Business Address with Photo', 'Residence Address', 'Office Address/Passport Size Lab Print Photo/Signature', WITHDRAWAL_FIELD,
+            'Business Address with Photo', 'Residence Address', OFFICE_PACKAGE_FIELD, WITHDRAWAL_FIELD,
         ))]
         mappings = VerifyPortal.auto_mapping(portal, fields, portal.trips, Path('unused'))
         self.assertEqual([(m['trip_id'], m['attachment_ids']) for m in mappings], [
-            ('office-1', ['0', '2']), ('house-2', ['3']), ('office-1', ['1']), ('bank-3', ['5']),
+            ('office-1', ['0', '2']), ('house-2', ['3']), ('office-1', ['0', '1', '2']), ('bank-3', ['5']),
         ])
+        self.assertEqual(mappings[2]['attachment_labels'], ['APPLICANT OFFICE', 'APPLICANT SIGN', 'APPLICANT OFFICE'])
+        self.assertEqual(mappings[2]['family'], 'office_photo_signature')
+        self.assertEqual(self.map_field(portal, 'Office Signature')['attachment_ids'], ['1'])
         portal.ocr.read.assert_not_called()
+
+    def test_combined_office_package_does_not_guess_or_mix_trips(self):
+        photo = ('APPLICANT OFFICE', '')
+        sign = ('APPLICANT SIGN', '')
+        for groups in (((photo,),), ((sign,),), ((photo, sign, sign),), ((photo,), (sign,)),
+                       ((photo, sign), (photo, sign))):
+            with self.subTest(groups=groups):
+                portal = self.make_trip_portal(*[(str(i), "Applicant's Office Visit", cards)
+                                                 for i, cards in enumerate(groups)])
+                with self.assertRaisesRegex(HoldFile, 'Expected one applicant office trip'):
+                    self.map_field(portal, OFFICE_PACKAGE_FIELD)
+                portal.ocr.read.assert_not_called()
 
     def test_branch_conflict_on_a_mapped_bank_trip_holds_the_whole_request_before_any_save(self):
         portal = self.make_trip_portal(
@@ -261,7 +280,137 @@ class DailyRunnerMappingTests(unittest.TestCase):
         self.assertIn("conflicting document types", result["reason"])
 
 
+class VerifyPDFLayoutTests(unittest.TestCase):
+    cover = "Verification Report\nFile No: source-100\nCasey Example\nBANK STATEMENT VERIFICATION"
+    attachment = "Application ID :source-100 - 123\nAttachment - Bank Statement"
+    mapping = {"trip_id": "123", "report_kind": "bank", "attachment_labels": ["BANK STATEMENT"]}
+
+    @staticmethod
+    def make_pdf(*pages):
+        with pymupdf.open() as doc:
+            for text in pages:
+                doc.new_page().insert_text((50, 50), text)
+            return doc.tobytes()
+
+    def test_accepts_bank_office_and_house_covers_and_saved_attachments(self):
+        for kind, section, label in (
+            ("bank", "BANK STATEMENT VERIFICATION", "BANK STATEMENT"),
+            ("office", "APPLICANT EMPLOYMENT OR BUSINESS DETAILS", "APPLICANT OFFICE"),
+            ("residence", "APPLICANT PERSONAL DETAILS", "APPLICANT RESIDENCE"),
+        ):
+            with self.subTest(kind=kind), patch.multiple("daily_runner", pdf=pymupdf):
+                cover = self.cover.replace("BANK STATEMENT VERIFICATION", section)
+                attachment = self.attachment.replace("Bank Statement", label)
+                data = self.make_pdf(cover, f"{attachment}\n{attachment}", "Continuation of attachment")
+                mapping = {**self.mapping, "report_kind": kind, "attachment_labels": [label, label]}
+                self.assertEqual(check_verify_pdf(data, mapping, "source-100", "Casey Example"), 1)
+
+    def test_holds_exports_without_matching_page_one_and_exact_attachment_evidence(self):
+        for reason, pages in (
+            ("Page 1 must be", (self.attachment,)),
+            ("Page 1 must be", (self.attachment, self.cover)),
+            ("does not identify the expected applicant and file", (self.cover.replace("Casey Example", ""),
+                                                                   self.attachment + "\nCasey Example")),
+            ("expected bank verification section", (self.cover.replace("BANK STATEMENT VERIFICATION",
+                                                                         "APPLICANT PERSONAL DETAILS"), self.attachment)),
+            ("different file or trip", (self.cover + "\nTrip # 1234", self.attachment)),
+            ("another report page", (self.cover, self.attachment, self.cover)),
+            ("saved attachment headings and counts", (self.cover,)),
+            ("saved attachment headings and counts", (self.cover, self.attachment, self.attachment)),
+            ("unrelated attachment types", (self.cover, self.attachment.replace("Bank Statement", "Withdraw Letter"))),
+            ("expected file and trip", (self.cover, self.attachment.replace("123", "1234"))),
+            ("expected file and trip", (self.cover, self.attachment.replace("source-100", "source-101"))),
+        ):
+            with self.subTest(reason=reason, pages=pages), patch.multiple("daily_runner", pdf=pymupdf):
+                with self.assertRaisesRegex(HoldFile, reason):
+                    check_verify_pdf(self.make_pdf(*pages), self.mapping, "source-100", "Casey Example")
+
+    def test_office_package_pdf_requires_every_photo_and_one_signature(self):
+        cover = self.cover.replace('BANK STATEMENT VERIFICATION', 'OFFICE VERIFICATION')
+        marker = 'Application ID :source-100 - 123'
+        office = 'Attachment - Applicant Office'
+        sign = 'Attachment - Applicant Sign'
+        mapping = {**self.mapping, 'bank_label': OFFICE_PACKAGE_FIELD, 'family': 'office_photo_signature',
+                   'report_kind': 'office', 'attachment_labels': ['APPLICANT OFFICE', 'APPLICANT OFFICE', 'APPLICANT SIGN']}
+        thumb = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 20, 20), False)
+        thumb.clear_with(125)
+        variants = (
+            (f'{office}\n{office}\n{sign}', 2, mapping, None),
+            (f'{office}\n{sign}', 1, mapping, 'saved attachment headings and counts'),
+            (f'{office}\n{office}', 2, mapping, 'saved attachment headings and counts'),
+            (f'{office}\n{office}\n{sign}', 1, mapping, 'missing displayed APPLICANT OFFICE images'),
+            (sign, 0, {**mapping, 'family': 'signature', 'attachment_labels': ['APPLICANT SIGN']},
+             'must include the selected APPLICANT OFFICE images'),
+        )
+        for headings, photo_count, selection, error in variants:
+            with self.subTest(headings=headings, photo_count=photo_count), patch.multiple('daily_runner', pdf=pymupdf):
+                with pymupdf.open() as doc:
+                    doc.new_page().insert_text((50, 50), cover)
+                    page = doc.new_page()
+                    page.insert_text((50, 50), f'{marker}\n{headings}')
+                    for i in range(photo_count):
+                        page.insert_image(pymupdf.Rect(50 + 120*i, 150, 150 + 120*i, 250), pixmap=thumb)
+                    data = doc.tobytes()
+                if error:
+                    with self.assertRaisesRegex(HoldFile, error):
+                        check_verify_pdf(data, selection, 'source-100', 'Casey Example')
+                else:
+                    self.assertEqual(check_verify_pdf(data, selection, 'source-100', 'Casey Example'), 1)
+
+    def test_preflight_holds_entire_package_if_a_later_pdf_has_no_cover_even_with_the_right_hash(self):
+        bank = SimpleNamespace(guard_violation=False, open_fields=Mock(), page=Mock(), frame=Mock(), journal=Mock())
+        job = SimpleNamespace(applicant="Casey Example")
+        approval = Mock(return_value=True)
+        with tempfile.TemporaryDirectory() as tmp, patch.multiple("daily_runner", pdf=pymupdf, confirm=approval):
+            items = []
+            for index, pages in enumerate(((self.cover, self.attachment), (self.attachment,)), 1):
+                path = Path(tmp) / f"item-{index}.pdf"
+                path.write_bytes(self.make_pdf(*pages))
+                items.append({**self.mapping, "path": str(path), "source_file": "source-100",
+                              "visual_reviewed": True, "sha256": digest(path)})
+            with self.assertRaisesRegex(HoldFile, "Pre-upload PDF check failed.*Page 1 must be"):
+                BankPortal.upload(bank, job, items, Path(tmp))
+        bank.open_fields.assert_not_called()
+        bank.page.expect_response.assert_not_called()
+        bank.frame.locator.assert_not_called()
+        approval.assert_not_called()
+
+
 class PDFPreparationTests(unittest.TestCase):
+    def test_oversized_statement_is_compressed_without_prompting_or_losing_pages(self):
+        mapping = {**VerifyPDFLayoutTests.mapping, "field_id": "statement", "family": "statement",
+                   "attachment_labels": ["BANK STATEMENT"] * 2, "standalone": False}
+        job = SimpleNamespace(suffix="0002", applicant="Casey Example")
+        pages = [VerifyPDFLayoutTests.cover, VerifyPDFLayoutTests.attachment, VerifyPDFLayoutTests.attachment]
+        rng = random.Random(42)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            for name in ("downloads", "final", "previews"):
+                (folder / name).mkdir()
+            raw = folder / "downloads" / "native.pdf"
+            with pymupdf.open() as doc:
+                for index, text in enumerate(pages):
+                    page = doc.new_page()
+                    page.insert_text((50, 50), text)
+                    if index:
+                        width, height = 1200, 1600
+                        scan = pymupdf.Pixmap(pymupdf.csGRAY, width, height, rng.randbytes(width * height), False)
+                        page.insert_image(pymupdf.Rect(20, 85, 575, 825), pixmap=scan)
+                doc.save(raw, deflate=True)
+            original_hash = digest(raw)
+            self.assertGreater(raw.stat().st_size, 1_000_000)
+            approval = Mock()
+            with patch.multiple("daily_runner", pdf=pymupdf, confirm=approval), redirect_stdout(io.StringIO()):
+                item = prepare_pdf(raw, mapping, "source-100", job, folder, require_review=False)
+            approval.assert_not_called()
+            self.assertFalse(item["visual_reviewed"])
+            self.assertLess(item["bytes"], 1_000_000)
+            self.assertIn("bank-statement scan compression", item["compression"])
+            self.assertEqual(digest(raw), original_hash)
+            with pymupdf.open(item["path"]) as final:
+                self.assertEqual([p.get_text().strip() for p in final], pages)
+                self.assertEqual([len(p.get_image_info()) for p in final], [0, 1, 1])
+
     def test_label_fallback_requires_targeted_visual_review_for_upload(self):
         mapping = {"field_id": "withdrawal", "bank_label": WITHDRAWAL_FIELD, "family": "authorization",
                    "trip_id": "123", "standalone": True, "attachment_labels": ["WITHDRAW LETTER"],
@@ -274,7 +423,7 @@ class PDFPreparationTests(unittest.TestCase):
                     (folder / name).mkdir()
                 raw = folder / "downloads" / "native.pdf"
                 with pymupdf.open() as doc:
-                    doc.new_page().insert_text((50, 50), "Verification Report source-100 Casey Example")
+                    doc.new_page().insert_text((50, 50), "Verification Report\nFile No: source-100\nCasey Example")
                     doc.new_page().insert_text((50, 50), "Trip 123\nAttachment: WITHDRAW LETTER")
                     doc.save(raw)
                 approval = Mock(return_value=approved)
@@ -309,7 +458,7 @@ class PDFPreparationTests(unittest.TestCase):
                     origin.mkdir()
                     raw = origin / "native.pdf"
                     with pymupdf.open() as doc:
-                        doc.new_page().insert_text((50, 50), "Verification Report source-100 Casey Example")
+                        doc.new_page().insert_text((50, 50), "Verification Report\nFile No: source-100\nCasey Example")
                         doc.new_page().insert_text((50, 50), f"Trip 123\nAttachment: LOI\n{text}")
                         doc.save(raw)
                     mapping = {"field_id": str(field_id), "family": family, "trip_id": "123",
@@ -335,7 +484,7 @@ class PDFPreparationTests(unittest.TestCase):
                     (folder / name).mkdir()
                 raw = folder / "downloads" / "native.pdf"
                 with pymupdf.open() as doc:
-                    doc.new_page().insert_text((50, 50), "Verification Report source-100 Casey Example")
+                    doc.new_page().insert_text((50, 50), "Verification Report\nFile No: source-100\nCasey Example")
                     doc.new_page().insert_text((50, 50), f"Trip 123\nAttachment - {heading}")
                     doc.save(raw)
                 with patch.multiple("daily_runner", pdf=pymupdf), redirect_stdout(io.StringIO()):
@@ -352,11 +501,13 @@ class PDFPreparationTests(unittest.TestCase):
                 (folder / name).mkdir()
             raw = folder / "downloads" / "native.pdf"
             with pymupdf.open() as doc:
-                doc.new_page().insert_text((50, 50), "Verification Report source-100 Casey Example")
+                doc.new_page().insert_text((50, 50), "Verification Report\nFile No: source-100\nCasey Example")
+                doc.new_page().insert_text((50, 50), "Trip 123\nAttachment - Applicant Office")
                 doc.save(raw)
             approval = Mock(return_value=False)
             job = SimpleNamespace(suffix="0002", applicant="Casey Example")
-            mapping = {"field_id": "1", "family": "office", "trip_id": "123", "standalone": False}
+            mapping = {"field_id": "1", "family": "office", "trip_id": "123", "standalone": False,
+                       "attachment_labels": ["APPLICANT OFFICE"]}
             with patch.multiple("daily_runner", pdf=pymupdf, confirm=approval), redirect_stdout(io.StringIO()):
                 with self.assertRaisesRegex(HoldFile, "visual review was declined"):
                     prepare_pdf(raw, mapping, "source-100", job, folder, require_review=True)
